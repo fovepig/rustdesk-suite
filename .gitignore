@@ -1,0 +1,10 @@
+/target/
+**/target/
+node_modules/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+pro/data/
+deploy/data/
+.DS_Store
