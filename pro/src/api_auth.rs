@@ -94,6 +94,12 @@ pub async fn login(State(pool): State<SqlitePool>, body: String) -> ApiResult<Re
     if user.status < 0 {
         return Err(ApiError::bad("Account is not verified"));
     }
+    if !user.tfa_enabled
+        && user.third_auth_type.is_empty()
+        && crate::model::setting_bool(&pool, "new_user_enforce_tfa", false).await
+    {
+        return Err(ApiError::bad("2FA is required: ask the administrator to enable 2FA for this account"));
+    }
     if user.tfa_enabled && !user.tfa_secret.is_empty() {
         // Ask for TOTP.
         let secret = rand_token(24);
@@ -149,7 +155,8 @@ async fn login_second_step(pool: &SqlitePool, v: Value) -> ApiResult<Response> {
     let Some(sec) = crate::totp::from_base32(&user.tfa_secret) else {
         return Err(ApiError::bad("2FA is not configured"));
     };
-    if !crate::totp::verify(&sec, &code) {
+    let code_ok = crate::totp::verify(&sec, &code) || crate::auth::verify_backup_code(pool, user.id, &code).await;
+    if !code_ok {
         return Err(ApiError::bad("Wrong code"));
     }
     sqlx::query("DELETE FROM tfa_pending WHERE secret = ?")
@@ -262,4 +269,63 @@ pub async fn version() -> Json<Value> {
 pub async fn health(State(pool): State<SqlitePool>) -> Json<Value> {
     let devices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices").fetch_one(&pool).await.unwrap_or(0);
     Json(json!({"ok": true, "devices": devices, "site_name": setting(&pool, "site_name").await.unwrap_or_default()}))
+}
+
+// ---------------------------------------------------------------------------
+// Invites (public pages): GET /api/invite/check?token=... , POST /api/invite/accept
+// ---------------------------------------------------------------------------
+
+async fn valid_invite(pool: &SqlitePool, token: &str) -> Option<(String, String)> {
+    if token.len() < 16 {
+        return None;
+    }
+    let hash = crate::util::sha256_hex(token.as_bytes());
+    let row = sqlx::query_as::<_, (i64, i64, String)>("SELECT user_id, expires_at, email FROM invites WHERE token_hash = ? AND used = 0")
+        .bind(&hash)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()?;
+    let (user_id, expires_at, email) = row;
+    if expires_at < now() {
+        return None;
+    }
+    let user = user_by_id(pool, user_id).await.ok().flatten()?;
+    Some((user.name, email))
+}
+
+/// GET /api/invite/check?token=...
+pub async fn invite_check(
+    State(pool): State<SqlitePool>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let token = q.get("token").cloned().unwrap_or_default();
+    match valid_invite(&pool, &token).await {
+        Some((name, email)) => Ok(Json(json!({"name": name, "email": email}))),
+        None => Err(ApiError::not_found("Invite is invalid or expired")),
+    }
+}
+
+/// POST /api/invite/accept {token, password}
+pub async fn invite_accept(State(pool): State<SqlitePool>, body: String) -> ApiResult<Json<Value>> {
+    let v = parse_body(&body);
+    let token = sv(&v, "token");
+    let password = sv(&v, "password");
+    if password.len() < 6 {
+        return Err(ApiError::bad("Password must be at least 6 characters"));
+    }
+    let Some((name, _email)) = valid_invite(&pool, &token).await else {
+        return Err(ApiError::not_found("Invite is invalid or expired"));
+    };
+    let user = user_by_name(&pool, &name).await?.ok_or_else(|| ApiError::not_found("User not exist"))?;
+    let hash = crate::auth::hash_password(&password).await?;
+    sqlx::query("UPDATE users SET password_hash = ?, status = CASE WHEN status = -1 THEN 1 ELSE status END, updated_at = ? WHERE id = ?")
+        .bind(&hash)
+        .bind(now())
+        .bind(user.id)
+        .execute(&pool)
+        .await?;
+    let th = crate::util::sha256_hex(token.as_bytes());
+    sqlx::query("UPDATE invites SET used = 1 WHERE token_hash = ?").bind(&th).execute(&pool).await?;
+    Ok(Json(json!({"ok": true})))
 }

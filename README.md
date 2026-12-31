@@ -67,9 +67,13 @@ API 服务器（控制面）=`http://<host>:21114`（HTTPS 反代时填 https �
 
 本仓库 `pro/` 是净室独立实现（不包含官方任何代码/二进制），对照**客户端协议**逐条对齐，
 并实现了上表的功能子集（详见 [pro/README.md](pro/README.md) 的“功能清单”对照表）：
-登录/2FA/OIDC/LDAP、多地址簿+共享授权+旧版兼容、设备/分组/策略、心跳下发策略与远程断开、
-审计三件套+活动会话、部署/分配 API、录像、API 令牌、客户端生成器、Web 控制台（10 页）。
-客户端接口契约由 `pro/tests/smoke_test.py` 70+ 断言端到端覆盖。
+登录/2FA(含强制+备用码)/OIDC/LDAP、多地址簿+共享授权+旧版兼容、设备/分组/策略、心跳下发策略与远程断开、
+审计三件套+活动会话+控制台操作审计+保留清理、部署/分配 API、录像、API 令牌、客户端生成器、
+SMTP+邀请设密链接、角色权限（管理员 scope 角色 / 控制角色分组白名单）、Web 控制台（11 页）。
+`server/` 的 hbbs 另有可选联动补丁（`PRO_API_URL`）：DEPLOYMENT_REQUIRED / DISABLE_NEW_DEVICE /
+ACCESS_REQUIRE_LOGIN / ONLY_ADMIN_ACCESS_UNASSIGNED / ID_CHANGE_SUPPORT 在 hbbs 侧强制生效。
+客户端接口契约由 `pro/tests/smoke_test.py` 110+ 断言端到端覆盖；`tools/hbbs_gate_test.py`
+用原始 protobuf 报文验证 hbbs 联动。
 
 许可证：AGPL-3.0（同上游 client/server）。
 

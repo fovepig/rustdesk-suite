@@ -8,7 +8,7 @@ use hbb_common::{
     ResultType,
 };
 use serde_derive::{Deserialize, Serialize};
-use std::{collections::HashMap, collections::HashSet, net::SocketAddr, sync::Arc, time::Instant};
+use std::{collections::HashMap, collections::HashSet, net::IpAddr, net::SocketAddr, sync::Arc, time::Instant};
 
 type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
 type UserStatusMap = HashMap<Vec<u8>, Arc<(Option<Vec<u8>>, bool)>>;
@@ -133,6 +133,20 @@ impl PeerMap {
             log::info!("pk updated instead of insert");
         }
         register_pk_response::Result::OK
+    }
+
+    /// Find a peer id whose registered socket address uses `ip` (used by the pro access gate).
+    pub(crate) async fn find_by_ip(&self, ip: IpAddr) -> Option<String> {
+        let peers: Vec<(String, LockPeer)> = {
+            let map = self.map.read().await;
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        for (id, peer) in peers {
+            if peer.read().await.socket_addr.ip() == ip {
+                return Some(id);
+            }
+        }
+        None
     }
 
     #[inline]

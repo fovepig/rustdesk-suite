@@ -13,7 +13,7 @@ use hbb_common::{
     log,
     protobuf::{Message as _, MessageField},
     rendezvous_proto::{
-        register_pk_response::Result::{TOO_FREQUENT, UUID_MISMATCH},
+        register_pk_response::Result::{NOT_DEPLOYED, TOO_FREQUENT, UUID_MISMATCH},
         *,
     },
     tcp::FramedStream,
@@ -453,6 +453,16 @@ impl RendezvousServer {
                     } else if !self.check_ip_blocker(&ip, &id).await {
                         return send_rk_res(socket, addr, TOO_FREQUENT).await;
                     }
+                    // rustdesk-pro gateway (optional): deployment gating / new-device policy / ID change.
+                    match crate::pro_gate::register_pk_gate(&id, &base64::encode(&rk.uuid), &rk.old_id).await {
+                        crate::pro_gate::RegisterGate::Allow => {}
+                        crate::pro_gate::RegisterGate::NotDeployed => {
+                            return send_rk_res(socket, addr, NOT_DEPLOYED).await;
+                        }
+                        crate::pro_gate::RegisterGate::Reject => {
+                            return send_rk_res(socket, addr, UUID_MISMATCH).await;
+                        }
+                    }
                     let peer = self.pm.get_or(&id).await;
                     let (changed, ip_changed) = {
                         let peer = peer.read().await;
@@ -824,6 +834,21 @@ impl RendezvousServer {
                 return Ok((msg_out, None));
             }
             
+            // rustdesk-pro gateway (optional): access control
+            // (ACCESS_REQUIRE_LOGIN / ONLY_ADMIN_ACCESS_UNASSIGNED / control-role group scoping).
+            let from_id = self.pm.find_by_ip(addr.ip()).await.unwrap_or_default();
+            if let Some(reason) = crate::pro_gate::punch_denied(&from_id, &id).await {
+                log::info!("Punch hole to {} from {} ({}) denied: {}", id, addr, from_id, reason);
+                let mut msg_out = RendezvousMessage::new();
+                let res = PunchHoleResponse {
+                    failure: punch_hole_response::Failure::ID_NOT_EXIST.into(),
+                    other_failure: reason,
+                    ..Default::default()
+                };
+                msg_out.set_punch_hole_response(res);
+                return Ok((msg_out, None));
+            }
+
             // record punch hole request (from addr -> peer id/peer_addr)
             record_punch_req(
                 try_into_v4(addr).ip().to_string(),

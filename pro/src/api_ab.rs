@@ -47,7 +47,7 @@ pub async fn resolve_ab(pool: &SqlitePool, user: &User, guid: &str) -> ApiResult
     let Some((owner_id, rule)) = row else {
         return Err(ApiError::not_found("Address book not found"));
     };
-    if user.is_admin || owner_id == user.id {
+    if owner_id == user.id || crate::auth::has_scope(pool, user, "addressbooks").await {
         return Ok((false, 3.max(rule)));
     }
     let grant = sqlx::query_scalar::<_, i64>("SELECT rule FROM ab_grants WHERE guid = ? AND user_id = ?")
@@ -129,7 +129,7 @@ pub async fn ab_shared_profiles(
     let user = auth_user(&pool, &headers).await?;
     let (_current, page_size, offset) = page_bounds(&q);
     // Accessible profiles: owned, granted, or (admin) all.
-    let (total, rows) = if user.is_admin {
+    let (total, rows) = if crate::auth::has_scope(&pool, &user, "addressbooks").await {
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ab_profiles").fetch_one(&pool).await?;
         let rows = sqlx::query("SELECT * FROM ab_profiles ORDER BY created_at LIMIT ? OFFSET ?")
             .bind(page_size)
@@ -166,7 +166,7 @@ pub async fn ab_shared_profiles(
         let info_str: String = r.get("info");
         let info: Value = serde_json::from_str(&info_str).unwrap_or_else(|_| json!({}));
         let owner = crate::model::user_name_by_id(&pool, Some(owner_id)).await.unwrap_or_default();
-        let eff_rule = if user.is_admin || owner_id == user.id {
+        let eff_rule = if owner_id == user.id || user.is_admin {
             3.max(rule)
         } else {
             sqlx::query_scalar::<_, i64>("SELECT rule FROM ab_grants WHERE guid = ? AND user_id = ?")

@@ -176,6 +176,29 @@ CREATE TABLE IF NOT EXISTS switch_grants (
   device_id TEXT NOT NULL DEFAULT '',
   ts INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS roles (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL DEFAULT 'admin',
+  permissions TEXT NOT NULL DEFAULT '{}',
+  note TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tfa_backup_codes (
+  user_id INTEGER NOT NULL,
+  code_hash TEXT NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, code_hash)
+);
+CREATE TABLE IF NOT EXISTS invites (
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  expires_at INTEGER NOT NULL DEFAULT 0,
+  used INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS records (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL UNIQUE,
@@ -196,6 +219,14 @@ pub async fn init(path: &str) -> anyhow::Result<SqlitePool> {
         .connect_with(opts)
         .await?;
     sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+    // Lightweight migrations for databases created by earlier versions.
+    for stmt in [
+        "ALTER TABLE users ADD COLUMN admin_role_id INTEGER",
+        "ALTER TABLE users ADD COLUMN control_role_id INTEGER",
+        "ALTER TABLE devices ADD COLUMN strategy_id INTEGER",
+    ] {
+        let _ = sqlx::raw_sql(stmt).execute(&pool).await;
+    }
     // Seed default admin account on first run: admin / test1234 (same as official Pro first login).
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
         .fetch_one(&pool)

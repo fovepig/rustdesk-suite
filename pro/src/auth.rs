@@ -20,7 +20,19 @@ pub fn bearer(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-/// Issue an opaque access token for a user (login session). Stored hashed; sliding 7-day expiry.
+/// Hours a login session stays valid; 0 (default) = sliding 7-day session.
+async fn session_expire_hours(pool: &SqlitePool) -> i64 {
+    crate::model::setting(pool, "session_expire_hours")
+        .await
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .unwrap_or(0)
+        .clamp(0, 24 * 365)
+}
+
+/// Issue an opaque access token for a user (login session). Stored hashed; sliding 7-day expiry,
+/// or a fixed lifetime when `session_expire_hours` is configured (SESSION_EXPIRE_SINCE_LOGIN).
 pub async fn create_token(
     pool: &SqlitePool,
     user_id: i64,
@@ -30,6 +42,8 @@ pub async fn create_token(
     let token = crate::util::rand_token(32);
     let hash = sha256_hex(token.as_bytes());
     let t = now();
+    let hours = session_expire_hours(pool).await;
+    let expires = if hours > 0 { t + hours * 3600 } else { t + 7 * 86400 };
     sqlx::query(
         "INSERT INTO auth_tokens (token_hash, user_id, device_id, device_uuid, created_at, expires_at, last_used_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -39,7 +53,7 @@ pub async fn create_token(
     .bind(device_id)
     .bind(device_uuid)
     .bind(t)
-    .bind(t + 7 * 86400)
+    .bind(expires)
     .bind(t)
     .execute(pool)
     .await?;
@@ -79,21 +93,79 @@ pub async fn auth_user(pool: &SqlitePool, headers: &HeaderMap) -> ApiResult<User
         return Err(ApiError::unauthorized("Account is disabled"));
     }
     // Sliding expiration, refreshed at most once a minute to avoid write amplification.
+    // With a fixed `session_expire_hours` configured the expiry never slides.
+    let fixed_session = session_expire_hours(pool).await > 0;
     if let Some(exp) = sqlx::query_as::<_, (i64,)>("SELECT last_used_at FROM auth_tokens WHERE token_hash = ?")
         .bind(&hash)
         .fetch_optional(pool)
         .await?
     {
         if t - exp.0 > 60 {
-            sqlx::query("UPDATE auth_tokens SET last_used_at = ?, expires_at = ? WHERE token_hash = ?")
-                .bind(t)
-                .bind(t + 7 * 86400)
-                .bind(&hash)
-                .execute(pool)
-                .await?;
+            if fixed_session {
+                sqlx::query("UPDATE auth_tokens SET last_used_at = ? WHERE token_hash = ?")
+                    .bind(t)
+                    .bind(&hash)
+                    .execute(pool)
+                    .await?;
+            } else {
+                sqlx::query("UPDATE auth_tokens SET last_used_at = ?, expires_at = ? WHERE token_hash = ?")
+                    .bind(t)
+                    .bind(t + 7 * 86400)
+                    .bind(&hash)
+                    .execute(pool)
+                    .await?;
+            }
         }
     }
     Ok(user)
+}
+
+/// Scopes granted to a console operator. `["*"]` for primary admins.
+pub async fn console_scopes(pool: &SqlitePool, user: &User) -> Vec<String> {
+    if user.is_admin {
+        return vec!["*".to_string()];
+    }
+    let Some(rid) = user.admin_role_id else { return Vec::new() };
+    let row = sqlx::query_as::<_, (String,)>("SELECT permissions FROM roles WHERE id = ? AND kind = 'admin'")
+        .bind(rid)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    match row {
+        Some((p,)) => {
+            let v: serde_json::Value = serde_json::from_str(&p).unwrap_or_default();
+            v.get("scopes")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default()
+        }
+        None => Vec::new(),
+    }
+}
+
+pub async fn has_scope(pool: &SqlitePool, user: &User, scope: &str) -> bool {
+    if user.is_admin {
+        return true;
+    }
+    let scopes = console_scopes(pool, user).await;
+    scopes.iter().any(|s| s == "*" || s == scope)
+}
+
+/// Requires a logged-in console operator holding `scope` (empty scope = any operator).
+pub async fn require_scope(pool: &SqlitePool, headers: &HeaderMap, scope: &str) -> ApiResult<User> {
+    let u = auth_user(pool, headers).await?;
+    if u.is_admin {
+        return Ok(u);
+    }
+    let scopes = console_scopes(pool, &u).await;
+    if scopes.is_empty() {
+        return Err(ApiError::forbidden("Admin required!"));
+    }
+    if scope.is_empty() || scopes.iter().any(|s| s == "*" || s == scope) {
+        return Ok(u);
+    }
+    Err(ApiError::forbidden(format!("Permission denied: missing scope '{scope}'")))
 }
 
 pub async fn require_admin(pool: &SqlitePool, headers: &HeaderMap) -> ApiResult<User> {
@@ -102,6 +174,51 @@ pub async fn require_admin(pool: &SqlitePool, headers: &HeaderMap) -> ApiResult<
         return Err(ApiError::forbidden("Admin required!"));
     }
     Ok(u)
+}
+
+/// Verify a TOTP backup code for the user (one-time use). Returns true on success.
+pub async fn verify_backup_code(pool: &SqlitePool, user_id: i64, code: &str) -> bool {
+    let code = code.trim().to_ascii_lowercase();
+    if code.len() < 6 {
+        return false;
+    }
+    let hash = sha256_hex(code.as_bytes());
+    let row = sqlx::query_as::<_, (i64,)>("SELECT used FROM tfa_backup_codes WHERE user_id = ? AND code_hash = ?")
+        .bind(user_id)
+        .bind(&hash)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    match row {
+        Some((0,)) => {
+            let _ = sqlx::query("UPDATE tfa_backup_codes SET used = 1 WHERE user_id = ? AND code_hash = ?")
+                .bind(user_id)
+                .bind(&hash)
+                .execute(pool)
+                .await;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Generate fresh backup codes for a user (replaces existing ones). Returns the plain codes.
+pub async fn generate_backup_codes(pool: &SqlitePool, user_id: i64, n: usize) -> ApiResult<Vec<String>> {
+    sqlx::query("DELETE FROM tfa_backup_codes WHERE user_id = ?").bind(user_id).execute(pool).await?;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let code = crate::util::rand_token(4); // 8 hex chars
+        let hash = sha256_hex(code.as_bytes());
+        sqlx::query("INSERT OR IGNORE INTO tfa_backup_codes (user_id, code_hash, used, created_at) VALUES (?, ?, 0, ?)")
+            .bind(user_id)
+            .bind(&hash)
+            .bind(now())
+            .execute(pool)
+            .await?;
+        out.push(code);
+    }
+    Ok(out)
 }
 
 /// Accept either an admin login token or a server API token (used by /api/devices/*).

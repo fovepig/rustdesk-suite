@@ -19,6 +19,8 @@ pub struct User {
     pub third_auth_type: String,
     pub oidc_sub: String,
     pub strategy_id: Option<i64>,
+    pub admin_role_id: Option<i64>,
+    pub control_role_id: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
     pub last_login_at: i64,
@@ -42,6 +44,8 @@ impl User {
             third_auth_type: r.try_get("third_auth_type")?,
             oidc_sub: r.try_get("oidc_sub")?,
             strategy_id: r.try_get("strategy_id")?,
+            admin_role_id: r.try_get("admin_role_id").unwrap_or(None),
+            control_role_id: r.try_get("control_role_id").unwrap_or(None),
             created_at: r.try_get("created_at")?,
             updated_at: r.try_get("updated_at")?,
             last_login_at: r.try_get("last_login_at")?,
@@ -215,6 +219,15 @@ pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<()
         .execute(pool)
         .await?;
     Ok(())
+}
+
+pub async fn setting_bool(pool: &SqlitePool, key: &str, default: bool) -> bool {
+    let s = setting(pool, key).await.unwrap_or_default();
+    let s = s.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return default;
+    }
+    matches!(s.as_str(), "1" | "true" | "y" | "yes" | "on")
 }
 
 pub async fn json_setting(pool: &SqlitePool, key: &str) -> Value {

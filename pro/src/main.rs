@@ -7,9 +7,11 @@ mod api_group;
 mod api_sync;
 mod auth;
 mod db;
+mod internal;
 mod ldap;
 mod model;
 mod oidc;
+mod smtp;
 mod totp;
 mod util;
 
@@ -48,8 +50,14 @@ fn app(pool: SqlitePool) -> Router {
     Router::new()
         // ---- static web console ----
         .route("/", get(index))
+        .route("/invite", get(index))
         .route("/assets/app.js", get(app_js))
         .route("/assets/style.css", get(style_css))
+        // ---- internal gateway for the patched hbbs (X-Pro-Secret) ----
+        .route("/api/internal/hbbs/check", post(internal::hbbs_check))
+        // ---- public invite pages ----
+        .route("/api/invite/check", get(api_auth::invite_check))
+        .route("/api/invite/accept", post(api_auth::invite_accept))
         // ---- client contract: auth / account ----
         .route("/api/login-options", get(api_auth::login_options))
         .route("/api/login", post(api_auth::login))
@@ -126,6 +134,11 @@ fn app(pool: SqlitePool) -> Router {
         .route("/admin/api/api-tokens", get(admin::api_tokens).post(admin::api_token_create))
         .route("/admin/api/api-tokens/{id}", delete(admin::api_token_delete))
         .route("/admin/api/client-gen", post(admin::client_gen))
+        .route("/admin/api/me", get(admin::me))
+        .route("/admin/api/roles", get(admin::roles).post(admin::role_create))
+        .route("/admin/api/roles/{id}", put(admin::role_update).delete(admin::role_delete))
+        .route("/admin/api/invites", post(admin::invite_create))
+        .route("/admin/api/smtp/test", post(admin::smtp_test))
         .fallback(api_not_found)
         .with_state(pool)
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
@@ -157,6 +170,33 @@ async fn main() -> anyhow::Result<()> {
     util::set_records_dir(records_dir);
     let db_path = data_dir.join("pro.db");
     let pool = db::init(db_path.to_str().unwrap_or("data/pro.db")).await?;
+    // Housekeeping task: audit retention (AUDIT_RETENTION_DAYS) + stale ephemeral rows.
+    {
+        let bg = pool.clone();
+        tokio::spawn(async move {
+            loop {
+                let days: i64 = crate::model::setting(&bg, "audit_retention_days")
+                    .await
+                    .unwrap_or_default()
+                    .trim()
+                    .parse()
+                    .unwrap_or(0)
+                    .clamp(0, 3650);
+                let t = crate::util::now();
+                if days > 0 {
+                    let _ = sqlx::query("DELETE FROM audits WHERE ts < ?")
+                        .bind(t - days * 86400)
+                        .execute(&bg)
+                        .await;
+                }
+                let _ = sqlx::query("DELETE FROM audit_nonces WHERE ts < ?").bind(t - 600).execute(&bg).await;
+                let _ = sqlx::query("DELETE FROM tfa_pending WHERE created_at < ?").bind(t - 3600).execute(&bg).await;
+                let _ = sqlx::query("DELETE FROM oidc_pending WHERE created_at < ?").bind(t - 7200).execute(&bg).await;
+                let _ = sqlx::query("DELETE FROM invites WHERE expires_at < ?").bind(t).execute(&bg).await;
+                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            }
+        });
+    }
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     log::info!("rustdesk-pro v{} listening on http://{addr} (web console: / , client API base: http://{addr})", env!("CARGO_PKG_VERSION"));

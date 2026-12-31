@@ -17,7 +17,7 @@ pub async fn users(
     let user = auth_user(&pool, &headers).await?;
     let (_c, page_size, offset) = page_bounds(&q);
     let status_filter: Option<i64> = q.get("status").and_then(|s| s.parse().ok());
-    let (total, rows) = if user.is_admin {
+    let (total, rows) = if crate::auth::has_scope(&pool, &user, "devices").await {
         let (total, rows) = match status_filter {
             Some(st) => {
                 let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE status = ?")
@@ -72,7 +72,7 @@ pub async fn peers(
 ) -> ApiResult<Json<Value>> {
     let user = auth_user(&pool, &headers).await?;
     let (_c, page_size, offset) = page_bounds(&q);
-    let (total, rows) = if user.is_admin {
+    let (total, rows) = if crate::auth::has_scope(&pool, &user, "devices").await {
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices").fetch_one(&pool).await?;
         let rows = sqlx::query("SELECT * FROM devices ORDER BY id LIMIT ? OFFSET ?")
             .bind(page_size)
@@ -130,7 +130,7 @@ pub async fn device_group_accessible(
 ) -> ApiResult<Json<Value>> {
     let user = auth_user(&pool, &headers).await?;
     let (_c, page_size, offset) = page_bounds(&q);
-    let (total, rows) = if user.is_admin {
+    let (total, rows) = if crate::auth::has_scope(&pool, &user, "groups").await {
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_groups").fetch_one(&pool).await?;
         let rows = sqlx::query("SELECT id, name FROM device_groups ORDER BY id LIMIT ? OFFSET ?")
             .bind(page_size)

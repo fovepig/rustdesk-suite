@@ -23,13 +23,15 @@ pro/
 │   ├── api_audit.rs   /api/audit/{conn,file,alarm}（无鉴权上报+nonce 去重）+ 活动会话查询 + 备注
 │   ├── api_group.rs   /api/users /api/peers /api/device-group/accessible（"可访问设备"面板）
 │   ├── api_deploy.rs  /api/devices/deploy /api/devices/cli（API 令牌批量部署/分配）
-│   ├── admin.rs       /admin/api/*（Web 控制台后端：设备/用户/分组/策略/地址簿/审计/记录/设置/OIDC/令牌/客户端生成）
+│   ├── admin.rs       /admin/api/*（控制台后端：设备/用户/角色/分组/策略/地址簿/审计/记录/设置/OIDC/令牌/客户端生成/邀请）
+│   ├── internal.rs    /api/internal/hbbs/check — 给打过补丁的 hbbs 的访问控制网关（X-Pro-Secret）
 │   ├── ldap.rs        LDAP 登录（搜索+bind，自动建本地用户）
 │   ├── oidc.rs        OIDC 授权码登录（discovery/JWKS 校验/id_token，设备轮询）
+│   ├── smtp.rs        SMTP 邮件（邀请链接 / 测试）
 │   ├── totp.rs        RFC 6238 TOTP（HMAC-SHA1，30s，6 位）
 │   └── util.rs        JSON 提取、分页、ApiError
-├── web/               内置 Web 控制台（纯 HTML/CSS/JS，include_str! 打进二进制）
-├── tests/smoke_test.py  端到端冒烟测试（覆盖全部客户端契约 + 控制台 API，70+ 断言）
+├── web/               内置 Web 控制台（纯 HTML/CSS/JS，include_str! 打进二进制；含公开 /invite 设密页）
+├── tests/smoke_test.py  端到端冒烟测试（覆盖全部客户端契约 + 控制台 API + 角色/内部网关/邀请/备用码，110+ 断言）
 └── Cargo.toml
 ```
 
@@ -43,11 +45,13 @@ pro/
 | 客户端账号登录（UserModel.login/currentUser/logout） | ✅ | ✅ | 不透明 Bearer 令牌、滑动 7 天过期、401 语义与客户端一致 |
 | 登录错误/禁用/未验证状态 | ✅ | ✅ | 400/401 + `{"error": ...}` |
 | 2FA（TOTP）登录二步 | ✅ | ✅ | `email_check`/`tfa_check` 流程 + `secret` 二步校验 |
-| 2FA 强制新用户 / 备用码 | ✅ | ⚠️ 部分 | 控制台可对用户开关 2FA；无备用码/强制策略 |
+| 2FA 强制新用户（NEW_USER_ENFORCE_TFA） | ✅ | ✅ | 新用户自动生成 TOTP 并强制校验；OIDC 用户豁免 |
+| 2FA 备用码（一次性恢复码） | ✅ | ✅ | 控制台生成 8 个备用码（哈希存储，登录二步可用，单次消费） |
 | OIDC 单点登录（授权码+轮询） | ✅ | ✅ | `common-oidc` login-options、discovery、JWKS 验签、自动建号 |
 | LDAP 登录 | ✅ | ✅ | ldap:// 搜索+bind，登录时回退并自动建本地用户 |
-| SMTP（邀请邮件/邮件验证码/找回密码） | ✅ | ❌ | 控制台直接建号/重置密码替代 |
-| 用户邀请（invite/reinvite） | ✅ | ❌ | — |
+| SMTP 配置 + 测试发信 | ✅ | ✅ | 设置页 SMTP（starttls/tls/none）+ 测试邮件 |
+| 用户邀请（一次性设密链接 + 邮件） | ✅ | ✅ | 控制台「邀请」生成 7 天一次性链接；配 SMTP 可发信；公开 /invite 页面设密 |
+| 邮件验证码 TFA / 找回密码邮件 | ✅ | ❌ | TOTP + 备用码 + 控制台重置替代 |
 | 地址簿：个人地址簿（多地址簿 API） | ✅ | ✅ | `/api/ab/personal` `/peers` `/tags/{guid}` 等全套 |
 | 地址簿：标签/颜色/重命名/删除传播 | ✅ | ✅ | — |
 | 地址簿：共享地址簿 + 授权（只读/读写/完全控制） | ✅ | ✅ | 控制台管理 profiles/grants/peers |
@@ -55,28 +59,48 @@ pro/
 | 地址簿：回收站 / 规则 | ✅ | ❌ | — |
 | 设备管理（在线状态/主机名/系统/用户/备注） | ✅ | ✅ | 心跳 60s 在线窗口；sysinfo 上报 |
 | 设备分组 | ✅ | ✅ | 控制台 CRUD + 分组绑定策略 |
-| 用户分组 | ✅ | ❌ | — |
+| 用户分组 | ✅ | ❌ | 用角色+设备组近似 |
 | 设备部署 `/api/devices/deploy`（API 令牌） | ✅ | ✅ | `OK/INVALID_INPUT/ID_TAKEN` |
 | 设备分配 `--assign`（API 令牌 → cli 端点） | ✅ | ✅ | user/strategy/group/note/地址簿 preset 全部支持 |
 | 策略（安全设置同步） | ✅ | ✅ | 心跳下发 `config_options`；设备→用户→分组优先级；`modified_at` 变更检测 |
 | 策略分配界面 | ✅ | ✅ | 控制台策略编辑器（28 种常用选项） |
 | 审计：连接/文件/告警 上报（无鉴权+nonce 去重） | ✅ | ✅ | 空响应 200、5 分钟去重、active 查询、备注更新 |
-| 审计：控制台操作审计（ConsoleAudit） | ✅ | ⚠️ 部分 | 仅记录登录事件（kind=login） |
-| 审计：保留天数清理 | ✅ | ❌ | — |
+| 审计：控制台操作审计（ConsoleAudit） | ✅ | ✅ 基础 | 管理操作写 kind=console 审计（用户/角色/设置/策略等关键变更）+ 登录事件 |
+| 审计：保留天数清理（AUDIT_RETENTION_DAYS） | ✅ | ✅ | `audit_retention_days` 设置 + 后台任务每 10 分钟清理 |
+| 会话固定过期（SESSION_EXPIRE_SINCE_LOGIN） | ✅ | ✅ | `session_expire_hours`（0=滑动 7 天） |
 | 远程断开活动会话（heartbeat disconnect 指令） | ✅ | ✅ | 控制台"断开连接"→ 下次心跳下发 |
 | 会话录像上传 `/api/record` | ✅ | ✅ | new/part/tail/remove；控制台列表/下载/删除 |
 | 服务器 API 令牌（Tokens） | ✅ | ✅ | 控制台生成 `rdpro_...`、哈希存储 |
 | 自定义客户端生成器 | ✅ | ⚠️ 等价实现 | 生成 `RustDesk2.toml` + Win/mac/Linux 一键配置脚本（代替云构建签名安装包） |
 | 多中继/中继地理择优（geo） | ✅ | ❌ | 由 hbbs `-r` 多中继轮询承担 |
 | 服务器密钥对管理页面 | ✅ | ❌ | hbbs 的 `id_ed25519.pub` 直接填客户端 |
-| 角色权限（admin-roles / control-roles） | ✅ | ⚠️ 部分 | 管理员/普通用户二级；可访问设备按归属过滤 |
+| 角色权限（admin-roles / control-roles） | ✅ | ✅ 基础 | 管理员角色=控制台 scope 集（12 种，导航自动裁剪）；控制角色=设备组白名单（hbbs 联动执行）；主管理员=全权 |
+| 访问控制开关（hbbs 联动） | ✅ | ✅ | DEPLOYMENT_REQUIRED / DISABLE_NEW_DEVICE / ACCESS_REQUIRE_LOGIN / ONLY_ADMIN_ACCESS_UNASSIGNED / ID_CHANGE_SUPPORT（见下节） |
 | 团队（team） | ✅ | ❌ | — |
 | 站点公告/自定义客户端版本管理 | ✅ | ❌ | — |
-| Web 控制台 | ✅ 27 页 | ✅ 10 页 | 概览/设备/用户/分组/策略/共享地址簿/审计/会话记录/客户端生成/设置 |
+| Web 控制台 | ✅ 27 页 | ✅ 11 页 | 概览/设备/用户/角色/分组/策略/共享地址簿/审计/会话记录/客户端生成/设置（按角色 scope 裁剪导航） |
 
 > 客户端契约完整度：`tests/smoke_test.py` 覆盖登录(+2FA)、currentUser、全部地址簿端点、
 > sysinfo、heartbeat(+策略/断开)、audit 全套、可访问面板、deploy/cli、record、settings、
 > OIDC、client-gen 与管理端鉴权，全部通过。
+
+## hbbs 联动（访问控制强制开关）
+
+本仓库 `server/` 的 hbbs 已打上可选网关补丁（`server/src/pro_gate.rs`）：设置环境变量
+`PRO_API_URL=http://<pro>:21114`（+ `PRO_API_SECRET`，与 pro 的 `PRO_INTERNAL_SECRET` 或设置页
+「内部网关密钥」一致）后，hbbs 在注册与打洞两个点向 pro 的 `/api/internal/hbbs/check` 咨询：
+
+| pro 设置（控制台「设置→访问控制」） | 行为 |
+| --- | --- |
+| `deployment_required` | RegisterPk：未部署（devices.deployed=0）或未知设备 → `NOT_DEPLOYED`（客户端提示需 `--deploy`） |
+| `disable_new_device` | 未知设备一律 `NOT_DEPLOYED`，必须先经 deploy/cli/分配 |
+| `id_change_support` | 允许 RegisterPk.old_id→新 ID 迁移设备记录（控制台归属/分组随之迁移） |
+| `access_require_login` | PunchHoleRequest：主控设备必须已在 pro 绑定账号，否则拒绝（other_failure 提示） |
+| `only_admin_access_unassigned` | 目标设备未分配用户时，仅主控账号是主管理员才允许连接 |
+| 控制角色 | 主控账号绑定控制角色且 `all_groups=false` 时，仅允许连接自己设备或角色白名单设备组内的设备 |
+
+未设置 `PRO_API_URL` 时 hbbs 行为与上游完全一致（fail-open：pro 不可达时放行并记日志）。
+`tools/hbbs_gate_test.py` 用原始 protobuf UDP 报文对打过补丁的 hbbs 做端到端验证。
 
 ## 运行
 

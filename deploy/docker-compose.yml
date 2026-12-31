@@ -14,6 +14,9 @@ services:
     environment:
       # "-" = load or generate id_ed25519 in /data (shared with hbbr below)
       - KEY=${RUSTDESK_KEY:--}
+      # rustdesk-pro gateway: deployment / access-control gates (leave empty to disable)
+      - PRO_API_URL=${PRO_API_URL:-http://pro:21114}
+      - PRO_API_SECRET=${PRO_API_SECRET:-}
     volumes:
       - hbbs-data:/data
     ports:
@@ -44,6 +47,7 @@ services:
     restart: unless-stopped
     environment:
       - RUST_LOG=info
+      - PRO_INTERNAL_SECRET=${PRO_API_SECRET:-}
     volumes:
       - pro-data:/data
     ports:

@@ -22,7 +22,7 @@ const optList = (arr, cur, emptyLabel = '（无）') => {
   return h;
 };
 
-const S = { token: localStorage.getItem('rdpro_token') || '', user: null, view: 'dashboard', pendingLogin: null, cache: {} };
+const S = { token: localStorage.getItem('rdpro_token') || '', user: null, view: 'dashboard', pendingLogin: null, cache: {}, scopes: [] };
 
 async function api(path, method = 'GET', body) {
   const headers = {};
@@ -81,10 +81,27 @@ async function afterLogin(token) {
     throw new Error('该账号不是管理员，无法进入控制台');
   }
   S.user = me;
+  const me2 = await api('/admin/api/me').catch(() => null);
+  S.scopes = (me2 && me2.scopes) || (me.is_admin ? ['*'] : []);
+  if (!S.scopes.length) {
+    S.token = ''; localStorage.removeItem('rdpro_token');
+    throw new Error('该账号没有控制台权限');
+  }
+  applyNavScopes();
   $('#login').classList.add('hidden');
   $('#app').classList.remove('hidden');
-  $('#who').textContent = `${me.name}（管理员）`;
+  $('#who').textContent = `${me.name}${me.is_admin ? '（管理员）' : '（操作员）'}`;
   navigate('dashboard');
+}
+
+const VIEW_SCOPE = {
+  dashboard: '', devices: 'devices', users: 'users', roles: 'roles', groups: 'groups',
+  strategies: 'strategies', addressbook: 'addressbooks', audits: 'audits',
+  records: 'records', clientgen: 'clientgen', settings: 'settings',
+};
+function can(scope) { return S.scopes.includes('*') || (scope === '' ? S.scopes.length > 0 : S.scopes.includes(scope)); }
+function applyNavScopes() {
+  $$('#nav a').forEach((a) => a.classList.toggle('hidden', !can(VIEW_SCOPE[a.dataset.view] ?? '')));
 }
 
 async function submitLogin(username, password) {
@@ -114,6 +131,7 @@ async function submitLogin(username, password) {
 
 // ------------------------------------------------------------------ navigation
 function navigate(view) {
+  if (S.scopes.length && !can(VIEW_SCOPE[view] ?? '')) { toast('没有该页面的权限', true); return; }
   S.view = view;
   $$('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.view === view));
   const fn = VIEWS[view];
@@ -152,12 +170,13 @@ async function viewDashboard() {
 
 // ------------------------------------------------------------------ devices
 async function loadRefs() {
-  const [users, groups, strategies] = await Promise.all([
+  const [users, groups, strategies, roles] = await Promise.all([
     api('/admin/api/users?pageSize=1000').then((r) => r.data).catch(() => []),
     api('/admin/api/device-groups').catch(() => []),
     api('/admin/api/strategies').catch(() => []),
+    api('/admin/api/roles').catch(() => []),
   ]);
-  S.cache.users = users; S.cache.groups = groups; S.cache.strategies = strategies;
+  S.cache.users = users; S.cache.groups = groups; S.cache.strategies = strategies; S.cache.roles = roles;
 }
 
 async function viewDevices() {
@@ -259,6 +278,8 @@ async function viewUsers() {
         <button class="btn small" data-uact="edit" data-id="${u.id}">编辑</button>
         <button class="btn small" data-uact="pw" data-id="${u.id}">重置密码</button>
         <button class="btn small" data-uact="tfa" data-id="${u.id}" data-on="${u.tfa_enabled ? 1 : 0}">${u.tfa_enabled ? '关闭2FA' : '开启2FA'}</button>
+        ${u.tfa_enabled ? `<button class="btn small" data-uact="bk" data-id="${u.id}">备用码</button>` : ''}
+        <button class="btn small" data-uact="invite" data-id="${u.id}">邀请</button>
         <button class="btn small danger" data-uact="del" data-id="${u.id}">删除</button>
       </td>
     </tr>`).join('');
@@ -297,13 +318,35 @@ async function viewUsers() {
         `<button class="btn primary" onclick="closeModal();">完成</button>`);
       $('#modal-close').onclick = () => { closeModal(); viewUsers(); };
     }
+    if (act === 'bk') {
+      const res = await api(`/admin/api/users/${id}/tfa`, 'POST', { action: 'backup_codes' });
+      openModal('2FA 备用码（只显示这一次）', `
+        <p class="muted" style="margin-top:0">每个备用码只能使用一次，请妥善保存：</p>
+        <pre class="code">${esc((res.codes || []).join('\n'))}</pre>`,
+        `<button class="btn primary" onclick="closeModal()">完成</button>`);
+    }
+    if (act === 'invite') {
+      const res = await api('/admin/api/invites', 'POST', { user_id: id, send_email: false });
+      openModal('邀请链接（7 天有效，一次使用）', `
+        <div class="form-row"><label>发送给该用户设置密码</label><textarea readonly>${esc(res.url)}</textarea></div>
+        <div class="muted">${res.emailed ? '邮件已发送' : '未发送邮件（可在右侧复制链接；配置 SMTP 后可勾选发送邮件）'}</div>`,
+        `<button class="btn" id="inv-copy">复制链接</button><button class="btn" id="inv-mail">发送邮件</button><button class="btn primary" onclick="closeModal()">关闭</button>`);
+      $('#inv-copy').onclick = () => navigator.clipboard.writeText(res.url).then(() => toast('已复制'));
+      $('#inv-mail').onclick = async () => {
+        try { const r2 = await api('/admin/api/invites', 'POST', { user_id: id, send_email: true });
+          toast(r2.emailed ? '邮件已发送' : ('发送失败: ' + (r2.email_error || 'unknown')), !r2.emailed); }
+        catch (e) { toast(e.message, true); }
+      };
+    }
     if (act === 'del') { if (confirm('删除用户 ' + id + '？其设备将变为未分配')) { await api(`/admin/api/users/${id}`, 'DELETE'); toast('已删除'); viewUsers(); } }
   }));
 }
 
 function editUser(u) {
   const isNew = !u;
-  u = u || { name: '', display_name: '', email: '', note: '', status: 1, is_admin: false, strategy_id: null };
+  u = u || { name: '', display_name: '', email: '', note: '', status: 1, is_admin: false, strategy_id: null, admin_role_id: null, control_role_id: null };
+  const adminRoles = (S.cache.roles || []).filter((r) => r.kind === 'admin').map((r) => ({ id: r.id, name: r.name }));
+  const controlRoles = (S.cache.roles || []).filter((r) => r.kind === 'control').map((r) => ({ id: r.id, name: r.name }));
   openModal(isNew ? '新建用户' : `编辑用户 ${u.name}`, `
     <div class="form-row2">
       <div class="form-row"><label>用户名 *</label><input type="text" id="ue-name" value="${esc(u.name)}" ${isNew ? '' : 'disabled'}></div>
@@ -315,7 +358,11 @@ function editUser(u) {
     </div>
     <div class="form-row"><label>备注</label><input type="text" id="ue-note" value="${esc(u.note)}"></div>
     <div class="form-row"><label>绑定策略</label><select id="ue-strategy">${optList(S.cache.strategies, u.strategy_id, '（无）')}</select></div>
-    <div class="form-row"><label class="chk"><input type="checkbox" id="ue-admin" ${u.is_admin ? 'checked' : ''}> 管理员（可登录本控制台）</label></div>`,
+    <div class="form-row2">
+      <div class="form-row"><label>控制台角色（管理员角色）</label><select id="ue-arole">${optList(adminRoles, u.admin_role_id, '（无）')}</select></div>
+      <div class="form-row"><label>控制角色（连接访问范围）</label><select id="ue-crole">${optList(controlRoles, u.control_role_id, '（无）')}</select></div>
+    </div>
+    <div class="form-row"><label class="chk"><input type="checkbox" id="ue-admin" ${u.is_admin ? 'checked' : ''}> 主管理员（全部权限，可登录本控制台）</label></div>`,
     `<button class="btn" onclick="closeModal()">取消</button><button class="btn primary" id="ue-save">保存</button>`);
   $('#ue-save').onclick = async () => {
     try {
@@ -323,13 +370,18 @@ function editUser(u) {
         const r = await api('/admin/api/users', 'POST', {
           name: $('#ue-name').value.trim(), display_name: $('#ue-disp').value, email: $('#ue-email').value,
           note: $('#ue-note').value, strategy_id: Number($('#ue-strategy').value) || 0,
+          admin_role_id: Number($('#ue-arole').value) || 0, control_role_id: Number($('#ue-crole').value) || 0,
           is_admin: $('#ue-admin').checked, password: $('#ue-pass').value,
         });
-        closeModal(); toast(r.generated_password ? `已创建，初始密码：${r.generated_password}` : '已创建'); viewUsers();
+        let msg = r.generated_password ? `已创建，初始密码：${r.generated_password}` : '已创建';
+        if (r.tfa_secret) msg += ` · TFA 密钥：${r.tfa_secret}`;
+        closeModal(); toast(msg); viewUsers();
       } else {
         await api(`/admin/api/users/${u.id}`, 'PUT', {
           display_name: $('#ue-disp').value, email: $('#ue-email').value, note: $('#ue-note').value,
-          status: Number($('#ue-status').value), strategy_id: Number($('#ue-strategy').value) || 0, is_admin: $('#ue-admin').checked,
+          status: Number($('#ue-status').value), strategy_id: Number($('#ue-strategy').value) || 0,
+          admin_role_id: Number($('#ue-arole').value) || 0, control_role_id: Number($('#ue-crole').value) || 0,
+          is_admin: $('#ue-admin').checked,
         });
         closeModal(); toast('已保存'); viewUsers();
       }
@@ -650,7 +702,7 @@ async function viewAbPeers(p) {
 }
 
 // ------------------------------------------------------------------ audits
-const AUDIT_TABS = [['', '全部'], ['conn', '连接'], ['file', '文件传输'], ['alarm', '告警'], ['login', '登录']];
+const AUDIT_TABS = [['', '全部'], ['conn', '连接'], ['file', '文件传输'], ['alarm', '告警'], ['login', '登录'], ['console', '控制台']];
 async function viewAudits() {
   const kind = S.auditKind ?? '';
   const q = S.auditQ || '';
@@ -739,12 +791,93 @@ async function viewClientGen() {
   };
 }
 
+// ------------------------------------------------------------------ roles
+const ADMIN_SCOPES = [
+  ['devices', '设备管理'], ['users', '用户'], ['roles', '角色'], ['groups', '设备分组'],
+  ['strategies', '策略'], ['addressbooks', '共享地址簿'], ['audits', '审计日志'],
+  ['records', '会话记录'], ['tokens', 'API 令牌'], ['settings', '设置(含OIDC/LDAP/SMTP)'],
+  ['clientgen', '客户端生成'], ['*', '全部权限'],
+];
+async function viewRoles() {
+  const list = await api('/admin/api/roles');
+  const rows = list.map((r) => `
+    <tr><td>${r.id}</td><td><b>${esc(r.name)}</b></td>
+      <td>${r.kind === 'control' ? '<span class="badge orange">控制角色</span>' : '<span class="badge blue">管理员角色</span>'}</td>
+      <td>${r.kind === 'admin'
+        ? ((r.permissions.scopes || []).map((x) => `<span class="badge">${esc(x)}</span>`).join('') || '<span class="muted">-</span>')
+        : (r.permissions.all_groups ? '全部设备组' : `设备组: ${(r.permissions.groups || []).join(', ') || '无'}`)}</td>
+      <td>${r.user_count}</td><td>${esc(r.note || '')}</td>
+      <td class="ops"><button class="btn small" data-ract2="edit" data-id="${r.id}">编辑</button><button class="btn small danger" data-ract2="del" data-id="${r.id}">删除</button></td></tr>`).join('');
+  $('#main').innerHTML = `
+    <h2 class="page-title">角色</h2>
+    <div class="toolbar"><button class="btn primary" id="r-new">新建角色</button><span class="grow"></span><button class="btn" id="r-refresh">刷新</button></div>
+    <table><thead><tr><th>ID</th><th>名称</th><th>类型</th><th>权限</th><th>用户数</th><th>说明</th><th>操作</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="7" class="empty">暂无角色</td></tr>'}</tbody></table>
+    <div class="muted" style="margin-top:10px;font-size:12px">
+      · <b>管理员角色</b>：分给用户后可在控制台按其勾选的功能范围操作（在用户页「控制台角色」里绑定）。<br>
+      · <b>控制角色</b>：限制该账号的设备连接范围（设备组白名单，在自己的设备之外生效）；在开启访问控制时由 hbbs 联动执行。
+    </div>`;
+  $('#r-new').onclick = () => editRole(null);
+  $('#r-refresh').onclick = () => viewRoles();
+  $$('[data-ract2]').forEach((b) => b.addEventListener('click', async () => {
+    const id = Number(b.dataset.id);
+    if (b.dataset.ract2 === 'edit') editRole(list.find((x) => x.id === id));
+    if (b.dataset.ract2 === 'del') { if (confirm('删除角色？绑定用户将失去对应权限')) { await api(`/admin/api/roles/${id}`, 'DELETE'); toast('已删除'); viewRoles(); } }
+  }));
+}
+
+function editRole(r) {
+  const isNew = !r;
+  r = r || { name: '', kind: 'admin', permissions: {}, note: '' };
+  loadRefs().then(() => {
+    const groups = S.cache.groups || [];
+    const isAdminKind = r.kind !== 'control';
+    openModal(isNew ? '新建角色' : `编辑角色 ${r.name}`, `
+      <div class="form-row2">
+        <div class="form-row"><label>名称 *</label><input type="text" id="re-name" value="${esc(r.name)}"></div>
+        <div class="form-row"><label>类型</label><select id="re-kind"><option value="admin" ${isAdminKind ? 'selected' : ''}>管理员角色（控制台权限）</option><option value="control" ${!isAdminKind ? 'selected' : ''}>控制角色（连接范围）</option></select></div>
+      </div>
+      <div class="form-row" id="re-admin-box" ${isAdminKind ? '' : 'style="display:none"'}>
+        <label>控制台权限范围</label>
+        ${ADMIN_SCOPES.map(([k, label]) => `<label class="chk"><input type="checkbox" class="re-scope" value="${k}" ${(r.permissions.scopes || []).includes(k) ? 'checked' : ''}> ${label}</label>`).join('')}
+      </div>
+      <div class="form-row" id="re-control-box" ${isAdminKind ? 'style="display:none"' : ''}>
+        <label>允许访问的设备组（自己的设备始终可访问）</label>
+        <label class="chk"><input type="checkbox" id="re-allgroups" ${r.permissions.all_groups ? 'checked' : ''}> 全部设备组</label>
+        ${groups.map((g) => `<label class="chk"><input type="checkbox" class="re-group" value="${g.id}" ${(r.permissions.groups || []).includes(g.id) ? 'checked' : ''}> ${esc(g.name)}</label>`).join('')}
+      </div>
+      <div class="form-row"><label>说明</label><input type="text" id="re-note" value="${esc(r.note || '')}"></div>`,
+      `<button class="btn" onclick="closeModal()">取消</button><button class="btn primary" id="re-save">保存</button>`);
+    $('#re-kind').onchange = () => {
+      const adm = $('#re-kind').value === 'admin';
+      $('#re-admin-box').style.display = adm ? '' : 'none';
+      $('#re-control-box').style.display = adm ? 'none' : '';
+    };
+    $('#re-save').onclick = async () => {
+      try {
+        let permissions;
+        if ($('#re-kind').value === 'admin') {
+          permissions = { scopes: $$('.re-scope').filter((c) => c.checked).map((c) => c.value) };
+        } else {
+          permissions = { all_groups: $('#re-allgroups').checked, groups: $$('.re-group').filter((c) => c.checked).map((c) => Number(c.value)) };
+        }
+        const body = { name: $('#re-name').value.trim(), kind: $('#re-kind').value, permissions, note: $('#re-note').value };
+        if (isNew) await api('/admin/api/roles', 'POST', body);
+        else await api(`/admin/api/roles/${r.id}`, 'PUT', body);
+        closeModal(); toast('已保存'); viewRoles();
+      } catch (e) { toast(e.message, true); }
+    };
+  });
+}
+
 // ------------------------------------------------------------------ settings
 async function viewSettings() {
   const [st, oidc, tokens] = await Promise.all([
     api('/admin/api/settings'), api('/admin/api/oidc'), api('/admin/api/api-tokens'),
   ]);
   const ldap = st.ldap || {};
+  const smtp = st.smtp || {};
+  const chk = (id, label, on) => `<div class="form-row"><label class="chk"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}> ${label}</label></div>`;
   const oidcRows = oidc.map((p) => `
     <tr><td>${p.id}</td><td><b>${esc(p.name)}</b></td><td class="mono" style="font-size:12px">${esc(p.issuer)}</td>
     <td>${esc(p.client_id)}</td><td>${p.enabled ? '<span class="badge green">启用</span>' : '<span class="badge">停用</span>'}</td>
@@ -755,14 +888,53 @@ async function viewSettings() {
     <td class="ops"><button class="btn small danger" data-tact="del" data-id="${t.id}">删除</button></td></tr>`).join('');
   $('#main').innerHTML = `
     <h2 class="page-title">设置</h2>
-    <div class="card" style="max-width:720px">
+    <div class="card" style="max-width:760px">
       <div class="sec-title" style="margin-top:0">基础设置</div>
       <div class="form-row2">
         <div class="form-row"><label>站点名称</label><input type="text" id="st-site" value="${esc(st.site_name)}"></div>
-        <div class="form-row"><label>API 基础地址（OIDC 回调等使用，如 http://host:21114）</label><input type="text" id="st-api" value="${esc(st.api_base_url)}"></div>
+        <div class="form-row"><label>API 基础地址（OIDC 回调/邀请链接使用）</label><input type="text" id="st-api" value="${esc(st.api_base_url)}"></div>
       </div>
-      <div class="form-row"><label>每个地址簿最大联系人数（0 = 不限制）</label><input type="number" id="st-max" value="${esc(st.max_peer_one_ab || 0)}" style="width:140px"></div>
-      <button class="btn primary" id="st-save">保存设置</button>
+      <div class="form-row2">
+        <div class="form-row"><label>每个地址簿最大联系人数（0 = 不限制）</label><input type="number" id="st-max" value="${esc(st.max_peer_one_ab || 0)}"></div>
+        <div class="form-row"><label>登录会话有效期（小时，0 = 滑动 7 天）</label><input type="number" id="st-sess" value="${esc(st.session_expire_hours || 0)}"></div>
+      </div>
+      <div class="form-row2">
+        <div class="form-row"><label>审计日志保留天数（0 = 永久）</label><input type="number" id="st-audret" value="${esc(st.audit_retention_days || 0)}"></div>
+        <div class="form-row"><label>内部网关密钥（hbbs 联动，PRO_API_SECRET）</label><input type="text" id="st-secret" value="${esc(st.internal_secret || '')}" placeholder="留空则不校验"></div>
+      </div>
+      <button class="btn primary" id="st-save">保存基础设置</button>
+    </div>
+
+    <div class="card" style="margin-top:16px;max-width:760px">
+      <div class="sec-title" style="margin-top:0">访问控制（hbbs 联动，需 hbbs 设置 PRO_API_URL）</div>
+      ${chk('ac-deploy', '要求设备先经 API 部署（DEPLOYMENT_REQUIRED：未部署设备注册返回 NOT_DEPLOYED）', st.deployment_required)}
+      ${chk('ac-newdev', '禁止新设备注册（DISABLE_NEW_DEVICE：未知设备必须先由管理员部署/分配）', st.disable_new_device)}
+      ${chk('ac-login', '访问需要登录（ACCESS_REQUIRE_LOGIN：主控设备必须已登录账号）', st.access_require_login)}
+      ${chk('ac-admin', '仅管理员可访问未分配设备（ONLY_ADMIN_ACCESS_UNASSIGNED）', st.only_admin_access_unassigned)}
+      ${chk('ac-idchange', '允许客户端更换 ID（ID_CHANGE_SUPPORT）', st.id_change_support)}
+      ${chk('ac-enftfa', '新用户强制启用 2FA（NEW_USER_ENFORCE_TFA：新建用户自动生成 TOTP）', st.new_user_enforce_tfa)}
+      <button class="btn primary" id="ac-save">保存访问控制</button>
+    </div>
+
+    <div class="card" style="margin-top:16px;max-width:760px">
+      <div class="sec-title" style="margin-top:0">SMTP 邮件（邀请链接 / 测试）</div>
+      <div class="form-row2">
+        <div class="form-row"><label>SMTP 主机</label><input type="text" id="sm-host" value="${esc(smtp.host || '')}" placeholder="smtp.example.com"></div>
+        <div class="form-row"><label>端口</label><input type="number" id="sm-port" value="${esc(smtp.port || 587)}"></div>
+      </div>
+      <div class="form-row2">
+        <div class="form-row"><label>用户名</label><input type="text" id="sm-user" value="${esc(smtp.username || '')}"></div>
+        <div class="form-row"><label>密码</label><input type="password" id="sm-pass" value="${esc(smtp.password || '')}"></div>
+      </div>
+      <div class="form-row2">
+        <div class="form-row"><label>发件人（留空=用户名）</label><input type="text" id="sm-from" value="${esc(smtp.from || '')}" placeholder="noreply@example.com"></div>
+        <div class="form-row"><label>加密方式</label><select id="sm-enc"><option value="starttls" ${(smtp.encryption || 'starttls') === 'starttls' ? 'selected' : ''}>STARTTLS (587)</option><option value="tls" ${smtp.encryption === 'tls' ? 'selected' : ''}>TLS (465)</option><option value="none" ${smtp.encryption === 'none' ? 'selected' : ''}>无加密 (25)</option></select></div>
+      </div>
+      <div class="toolbar" style="margin-bottom:0">
+        <button class="btn primary" id="sm-save">保存 SMTP</button>
+        <input class="inp" id="sm-to" placeholder="测试收件人邮箱" style="width:220px">
+        <button class="btn" id="sm-test">发送测试邮件</button>
+      </div>
     </div>
 
     <div class="card" style="margin-top:16px;max-width:860px">
@@ -772,7 +944,7 @@ async function viewSettings() {
       <button class="btn" id="o-new" style="margin-top:10px">+ 添加提供方</button>
     </div>
 
-    <div class="card" style="margin-top:16px;max-width:720px">
+    <div class="card" style="margin-top:16px;max-width:760px">
       <div class="sec-title" style="margin-top:0">LDAP 登录</div>
       <div class="form-row"><label class="chk"><input type="checkbox" id="ld-en" ${ldap.enabled ? 'checked' : ''}> 启用 LDAP 认证（本地不存在的账号尝试 LDAP 登录并自动创建）</label></div>
       <div class="form-row2">
@@ -800,8 +972,42 @@ async function viewSettings() {
     </div>`;
 
   $('#st-save').onclick = async () => {
-    try { await api('/admin/api/settings', 'PUT', { site_name: $('#st-site').value, api_base_url: $('#st-api').value, max_peer_one_ab: Number($('#st-max').value) || 0 }); toast('已保存'); }
-    catch (e) { toast(e.message, true); }
+    try {
+      await api('/admin/api/settings', 'PUT', {
+        site_name: $('#st-site').value, api_base_url: $('#st-api').value,
+        max_peer_one_ab: Number($('#st-max').value) || 0,
+        session_expire_hours: Number($('#st-sess').value) || 0,
+        audit_retention_days: Number($('#st-audret').value) || 0,
+        internal_secret: $('#st-secret').value.trim(),
+      });
+      toast('已保存');
+    } catch (e) { toast(e.message, true); }
+  };
+  $('#ac-save').onclick = async () => {
+    try {
+      await api('/admin/api/settings', 'PUT', {
+        deployment_required: $('#ac-deploy').checked, disable_new_device: $('#ac-newdev').checked,
+        access_require_login: $('#ac-login').checked, only_admin_access_unassigned: $('#ac-admin').checked,
+        id_change_support: $('#ac-idchange').checked, new_user_enforce_tfa: $('#ac-enftfa').checked,
+      });
+      toast('已保存访问控制');
+    } catch (e) { toast(e.message, true); }
+  };
+  $('#sm-save').onclick = async () => {
+    try {
+      await api('/admin/api/settings', 'PUT', { smtp: {
+        host: $('#sm-host').value.trim(), port: Number($('#sm-port').value) || 587,
+        username: $('#sm-user').value.trim(), password: $('#sm-pass').value,
+        from: $('#sm-from').value.trim(), encryption: $('#sm-enc').value,
+      } });
+      toast('SMTP 已保存');
+    } catch (e) { toast(e.message, true); }
+  };
+  $('#sm-test').onclick = async () => {
+    try {
+      const r = await api('/admin/api/smtp/test', 'POST', { to: $('#sm-to').value.trim() });
+      if (r.ok) toast('测试邮件已发送'); else toast('发送失败: ' + (r.error || 'unknown'), true);
+    } catch (e) { toast(e.message, true); }
   };
   $('#o-new').onclick = () => editOidc(null);
   $$('[data-oact]').forEach((b) => b.addEventListener('click', async () => {
@@ -854,14 +1060,44 @@ function editOidc(p) {
   };
 }
 
+// ------------------------------------------------------------------ invite (public page)
+async function showInvitePage() {
+  $('#app').classList.add('hidden');
+  $('#login').classList.remove('hidden');
+  const token = new URLSearchParams(location.search).get('token') || '';
+  const card = $('.login-card');
+  card.innerHTML = `<div class="brand"><span class="logo">RD</span> 设置账号密码</div><div id="inv-msg" class="login-msg"></div><div id="inv-body"></div>`;
+  const body = $('#inv-body');
+  const msg = $('#inv-msg');
+  try {
+    const info = await api('/api/invite/check?token=' + encodeURIComponent(token));
+    body.innerHTML = `<div class="muted" style="margin-bottom:10px">账号：<b>${esc(info.name)}</b>${info.email ? ' · ' + esc(info.email) : ''}</div>
+      <input id="inv-pass" type="password" placeholder="新密码（至少 6 位）">
+      <input id="inv-pass2" type="password" placeholder="确认新密码">
+      <button id="inv-go" class="btn primary block">设置密码</button>`;
+    $('#inv-go').onclick = async () => {
+      const p1 = $('#inv-pass').value, p2 = $('#inv-pass2').value;
+      if (p1.length < 6) { msg.textContent = '密码至少 6 位'; return; }
+      if (p1 !== p2) { msg.textContent = '两次输入不一致'; return; }
+      try {
+        await api('/api/invite/accept', 'POST', { token, password: p1 });
+        body.innerHTML = `<p>密码已设置完成，现在可以在客户端用 <b>${esc(info.name)}</b> 登录。</p><a href="/">前往控制台登录 →</a>`;
+      } catch (e) { msg.textContent = e.message; }
+    };
+  } catch (e) {
+    msg.textContent = '邀请无效或已过期：' + e.message;
+  }
+}
+
 // ------------------------------------------------------------------ boot
 const VIEWS = {
-  dashboard: viewDashboard, devices: viewDevices, users: viewUsers, groups: viewGroups,
+  dashboard: viewDashboard, devices: viewDevices, users: viewUsers, roles: viewRoles, groups: viewGroups,
   strategies: viewStrategies, addressbook: viewAddressbook, audits: viewAudits,
   records: viewRecords, clientgen: viewClientGen, settings: viewSettings,
 };
 
 function boot() {
+  if (location.pathname === '/invite') { showInvitePage(); return; }
   $$('#nav a').forEach((a) => a.addEventListener('click', () => { if (a.dataset.view === 'addressbook') currentAb = null; navigate(a.dataset.view); }));
   $('#login-btn').onclick = async () => {
     $('#login-msg').textContent = '';
