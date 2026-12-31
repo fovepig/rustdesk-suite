@@ -1,0 +1,55 @@
+# rustdesk-suite full server stack: hbbs (rendezvous) + hbbr (relay) + rustdesk-pro (control plane)
+# Usage:  cd deploy && docker compose up -d --build
+# Ports:  21114 pro (API + web console) · 21115-21116 hbbs · 21117 hbbr · 21118/21119 websocket
+# Web console: http://<host>:21114  (default admin / test1234 — change it after first login)
+services:
+  hbbs:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+      target: server
+    image: rustdesk-suite-server:latest
+    command: ["hbbs"]
+    restart: unless-stopped
+    environment:
+      # "-" = load or generate id_ed25519 in /data (shared with hbbr below)
+      - KEY=${RUSTDESK_KEY:--}
+    volumes:
+      - hbbs-data:/data
+    ports:
+      - "21115:21115"
+      - "21116:21116"
+      - "21116:21116/udp"
+      - "21118:21118"
+
+  hbbr:
+    image: rustdesk-suite-server:latest
+    command: ["hbbr"]
+    restart: unless-stopped
+    depends_on: [hbbs]
+    environment:
+      - KEY=${RUSTDESK_KEY:--}
+    volumes:
+      - hbbs-data:/data   # shares the key pair with hbbs
+    ports:
+      - "21117:21117"
+      - "21119:21119"
+
+  pro:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.pro
+      target: pro
+    image: rustdesk-suite-pro:latest
+    restart: unless-stopped
+    environment:
+      - RUST_LOG=info
+    volumes:
+      - pro-data:/data
+    ports:
+      - "21114:21114"
+    depends_on: [hbbs]
+
+volumes:
+  hbbs-data:
+  pro-data:

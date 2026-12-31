@@ -1,0 +1,116 @@
+# rustdesk-pro — 开源自研的 RustDesk Server Pro 兼容控制面
+
+官方 RustDesk Server Pro 闭源收费（[rustdesk-server-pro](https://github.com/rustdesk/rustdesk-server-pro)
+仓库只有安装脚本和预编译二进制）。本目录是对照其**客户端公开协议**（以及 1.8.8 版二进制的
+行为探测）独立实现的兼容控制面：**原版 OSS 客户端（1.3+/1.5.x）无需修改**，配置 API 服务器
+指向本服务即可获得 Pro 的主要功能。
+
+- 语言：Rust（axum 0.8 + sqlx/SQLite + reqwest + ldap3）
+- 端口：`21114`（HTTP API + 内置 Web 控制台）
+- 默认账号：`admin` / `test1234`（首次启动自动创建，请立即修改）
+- 许可证：AGPL-3.0
+
+```
+pro/
+├── src/
+│   ├── main.rs        路由表 + 启动（--port/--host/--data 或 PRO_PORT/PRO_HOST/PRO_DATA_DIR）
+│   ├── db.rs          SQLite schema（22 张表）与初始化
+│   ├── model.rs       User / Device 模型与 wire payload
+│   ├── auth.rs        Bearer 令牌、会话、admin 校验、API token
+│   ├── api_auth.rs    /api/login(/login-options/currentUser/logout) + 2FA 二步 + OIDC 端点
+│   ├── api_ab.rs      多地址簿（personal/shared/profiles/peers/tags）+ 旧版单地址簿兼容
+│   ├── api_sync.rs    /api/sysinfo /api/heartbeat(策略下发+断开+刷新) /api/switch-grant /api/record
+│   ├── api_audit.rs   /api/audit/{conn,file,alarm}（无鉴权上报+nonce 去重）+ 活动会话查询 + 备注
+│   ├── api_group.rs   /api/users /api/peers /api/device-group/accessible（"可访问设备"面板）
+│   ├── api_deploy.rs  /api/devices/deploy /api/devices/cli（API 令牌批量部署/分配）
+│   ├── admin.rs       /admin/api/*（Web 控制台后端：设备/用户/分组/策略/地址簿/审计/记录/设置/OIDC/令牌/客户端生成）
+│   ├── ldap.rs        LDAP 登录（搜索+bind，自动建本地用户）
+│   ├── oidc.rs        OIDC 授权码登录（discovery/JWKS 校验/id_token，设备轮询）
+│   ├── totp.rs        RFC 6238 TOTP（HMAC-SHA1，30s，6 位）
+│   └── util.rs        JSON 提取、分页、ApiError
+├── web/               内置 Web 控制台（纯 HTML/CSS/JS，include_str! 打进二进制）
+├── tests/smoke_test.py  端到端冒烟测试（覆盖全部客户端契约 + 控制台 API，70+ 断言）
+└── Cargo.toml
+```
+
+## 功能清单（对照官方 Pro 1.8.8 分析）
+
+官方 Pro 的功能由 1.8.8 二进制启动日志、内置控制台（UmiJS，27 个页面）与 50+ 个
+`/api/*` 管理接口得出。对照如下：
+
+| 功能 | 官方 Pro | 本项目 | 说明 |
+| --- | --- | --- | --- |
+| 客户端账号登录（UserModel.login/currentUser/logout） | ✅ | ✅ | 不透明 Bearer 令牌、滑动 7 天过期、401 语义与客户端一致 |
+| 登录错误/禁用/未验证状态 | ✅ | ✅ | 400/401 + `{"error": ...}` |
+| 2FA（TOTP）登录二步 | ✅ | ✅ | `email_check`/`tfa_check` 流程 + `secret` 二步校验 |
+| 2FA 强制新用户 / 备用码 | ✅ | ⚠️ 部分 | 控制台可对用户开关 2FA；无备用码/强制策略 |
+| OIDC 单点登录（授权码+轮询） | ✅ | ✅ | `common-oidc` login-options、discovery、JWKS 验签、自动建号 |
+| LDAP 登录 | ✅ | ✅ | ldap:// 搜索+bind，登录时回退并自动建本地用户 |
+| SMTP（邀请邮件/邮件验证码/找回密码） | ✅ | ❌ | 控制台直接建号/重置密码替代 |
+| 用户邀请（invite/reinvite） | ✅ | ❌ | — |
+| 地址簿：个人地址簿（多地址簿 API） | ✅ | ✅ | `/api/ab/personal` `/peers` `/tags/{guid}` 等全套 |
+| 地址簿：标签/颜色/重命名/删除传播 | ✅ | ✅ | — |
+| 地址簿：共享地址簿 + 授权（只读/读写/完全控制） | ✅ | ✅ | 控制台管理 profiles/grants/peers |
+| 地址簿：旧版单地址簿兼容（老 Sciter 客户端） | ✅ | ✅ | `GET/POST /api/ab`、`POST /api/ab/get`（双重转义格式） |
+| 地址簿：回收站 / 规则 | ✅ | ❌ | — |
+| 设备管理（在线状态/主机名/系统/用户/备注） | ✅ | ✅ | 心跳 60s 在线窗口；sysinfo 上报 |
+| 设备分组 | ✅ | ✅ | 控制台 CRUD + 分组绑定策略 |
+| 用户分组 | ✅ | ❌ | — |
+| 设备部署 `/api/devices/deploy`（API 令牌） | ✅ | ✅ | `OK/INVALID_INPUT/ID_TAKEN` |
+| 设备分配 `--assign`（API 令牌 → cli 端点） | ✅ | ✅ | user/strategy/group/note/地址簿 preset 全部支持 |
+| 策略（安全设置同步） | ✅ | ✅ | 心跳下发 `config_options`；设备→用户→分组优先级；`modified_at` 变更检测 |
+| 策略分配界面 | ✅ | ✅ | 控制台策略编辑器（28 种常用选项） |
+| 审计：连接/文件/告警 上报（无鉴权+nonce 去重） | ✅ | ✅ | 空响应 200、5 分钟去重、active 查询、备注更新 |
+| 审计：控制台操作审计（ConsoleAudit） | ✅ | ⚠️ 部分 | 仅记录登录事件（kind=login） |
+| 审计：保留天数清理 | ✅ | ❌ | — |
+| 远程断开活动会话（heartbeat disconnect 指令） | ✅ | ✅ | 控制台"断开连接"→ 下次心跳下发 |
+| 会话录像上传 `/api/record` | ✅ | ✅ | new/part/tail/remove；控制台列表/下载/删除 |
+| 服务器 API 令牌（Tokens） | ✅ | ✅ | 控制台生成 `rdpro_...`、哈希存储 |
+| 自定义客户端生成器 | ✅ | ⚠️ 等价实现 | 生成 `RustDesk2.toml` + Win/mac/Linux 一键配置脚本（代替云构建签名安装包） |
+| 多中继/中继地理择优（geo） | ✅ | ❌ | 由 hbbs `-r` 多中继轮询承担 |
+| 服务器密钥对管理页面 | ✅ | ❌ | hbbs 的 `id_ed25519.pub` 直接填客户端 |
+| 角色权限（admin-roles / control-roles） | ✅ | ⚠️ 部分 | 管理员/普通用户二级；可访问设备按归属过滤 |
+| 团队（team） | ✅ | ❌ | — |
+| 站点公告/自定义客户端版本管理 | ✅ | ❌ | — |
+| Web 控制台 | ✅ 27 页 | ✅ 10 页 | 概览/设备/用户/分组/策略/共享地址簿/审计/会话记录/客户端生成/设置 |
+
+> 客户端契约完整度：`tests/smoke_test.py` 覆盖登录(+2FA)、currentUser、全部地址簿端点、
+> sysinfo、heartbeat(+策略/断开)、audit 全套、可访问面板、deploy/cli、record、settings、
+> OIDC、client-gen 与管理端鉴权，全部通过。
+
+## 运行
+
+```bash
+cargo build --release
+./target/release/rustdesk-pro --data ./data --port 21114
+# 浏览器打开 http://<host>:21114  →  admin / test1234
+```
+
+环境变量：`PRO_PORT`（默认 21114）、`PRO_HOST`（默认 0.0.0.0）、`PRO_DATA_DIR`（默认 `data/`，
+内含 `pro.db` 与 `records/` 录像目录）。
+
+配合 OSS 服务端：`server/` 的 hbbs（21115-21116/21118）与 hbbr（21117/21119）照常部署
+（见 `deploy/`）。客户端填：
+- ID 服务器 / 中继：`hbbs 主机`
+- Key：`hbbs` 生成的 `id_ed25519.pub`
+- API 服务器：`http://<host>:21114`（或 HTTPS 反代地址；`.114` 的推导规则见客户端文档）
+
+客户端主机进程启动后会自动 `POST /api/sysinfo`（返回 `SYSINFO_UPDATED` → 客户端进入 Pro
+模式）并每 3–15 s 心跳。
+
+## 客户端 API 契约要点（实现依据）
+
+- 动作类端点（peer/tag 增删改）成功 = **HTTP 200 且 body 严格为空**；错误 = `{"error": "..."}`
+- `POST /api/sysinfo` 成功 = 纯文本 `SYSINFO_UPDATED`（否则客户端 is_pro 不开）
+- `/api/audit/*` 上报无 Authorization，nonce 5 分钟内去重；`GET /api/audit/conn/active` 返回
+  JSON **字符串**（guid）或 `null`
+- 列表端点统一 `{"total": n, "data": [...]}`，分页 `current`(1 起) / `pageSize`
+- 401 会让客户端清本地会话；错误文案为客户端翻译 key（"User not exist"、"Wrong password" 等）
+- `GET /api/login-options` 返回 `["common-oidc/<json>"]`（官方 1.8.8 实测一致的格式）
+
+## 测试
+
+```bash
+# 起服务后：
+python3 tests/smoke_test.py http://127.0.0.1:21114
+```

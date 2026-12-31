@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RustDesk Suite · Pro 控制台</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<div id="login" class="login-wrap hidden">
+  <div class="login-card">
+    <div class="brand"><span class="logo">RD</span> RustDesk Suite <small>Pro 控制台</small></div>
+    <div id="login-msg" class="login-msg"></div>
+    <input id="login-user" placeholder="用户名" autocomplete="username">
+    <input id="login-pass" type="password" placeholder="密码" autocomplete="current-password">
+    <button id="login-btn" class="btn primary block">登 录</button>
+    <div class="hint">首次使用默认账号 admin / test1234</div>
+  </div>
+</div>
+
+<div id="app" class="layout hidden">
+  <aside class="sidebar">
+    <div class="brand"><span class="logo">RD</span> RustDesk Suite</div>
+    <nav id="nav">
+      <a data-view="dashboard">概览</a>
+      <a data-view="devices">设备管理</a>
+      <a data-view="users">用户</a>
+      <a data-view="groups">设备分组</a>
+      <a data-view="strategies">策略</a>
+      <a data-view="addressbook">共享地址簿</a>
+      <a data-view="audits">审计日志</a>
+      <a data-view="records">会话记录</a>
+      <a data-view="clientgen">客户端生成</a>
+      <a data-view="settings">设置</a>
+    </nav>
+    <div class="side-foot">
+      <div id="who" class="who"></div>
+      <button id="logout-btn" class="btn small">退出登录</button>
+    </div>
+  </aside>
+  <main id="main" class="main"></main>
+</div>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-box">
+    <div class="modal-head"><span id="modal-title"></span><button class="x" id="modal-close">×</button></div>
+    <div id="modal-body" class="modal-body"></div>
+    <div id="modal-foot" class="modal-foot"></div>
+  </div>
+</div>
+<div id="toast" class="toast hidden"></div>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>

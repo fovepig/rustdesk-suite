@@ -1,0 +1,265 @@
+use crate::auth::{auth_user, create_token, verify_password};
+use crate::db;
+use crate::model::{setting, user_by_name, user_by_id, User};
+use crate::util::{now, parse_body, rand_token, sb, si, sv, ApiError, ApiResult};
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+use std::collections::HashMap;
+
+pub async fn bind_device(pool: &SqlitePool, user_id: i64, device_id: &str, uuid: &str) {
+    if device_id.is_empty() || device_id.len() > 253 {
+        return;
+    }
+    let t = now();
+    let existing = sqlx::query_as::<_, (Option<i64>,)>("SELECT user_id FROM devices WHERE id = ?")
+        .bind(device_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    match existing {
+        Some(_) => {
+            let _ = sqlx::query("UPDATE devices SET user_id = ?, uuid = CASE WHEN ? <> '' THEN ? ELSE uuid END, updated_at = ? WHERE id = ?")
+                .bind(user_id)
+                .bind(uuid)
+                .bind(uuid)
+                .bind(t)
+                .bind(device_id)
+                .execute(pool)
+                .await;
+        }
+        None => {
+            let _ = sqlx::query(
+                "INSERT INTO devices (id, uuid, user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(device_id)
+            .bind(uuid)
+            .bind(user_id)
+            .bind(t)
+            .bind(t)
+            .execute(pool)
+            .await;
+        }
+    }
+}
+
+/// GET /api/login-options -> JSON array of strings
+pub async fn login_options(State(pool): State<SqlitePool>) -> ApiResult<Json<Value>> {
+    // Mirrors official Pro: a single `common-oidc/<json list>` entry (array of {name, icon}).
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM oidc_providers WHERE enabled = 1 ORDER BY id")
+        .fetch_all(&pool)
+        .await?;
+    let providers: Vec<Value> = names.iter().map(|n| json!({"name": n})).collect();
+    Ok(Json(json!([format!("common-oidc/{}", Value::Array(providers))])))
+}
+
+/// POST /api/login
+pub async fn login(State(pool): State<SqlitePool>, body: String) -> ApiResult<Response> {
+    let v = parse_body(&body);
+    let typ = sv(&v, "type");
+    if typ == "email_code" || typ == "tfa_code" {
+        return login_second_step(&pool, v).await;
+    }
+    let username = sv(&v, "username");
+    let password = sv(&v, "password");
+    if username.is_empty() {
+        return Err(ApiError::bad("User not exist"));
+    }
+    let mut user = match user_by_name(&pool, &username).await? {
+        Some(u) => {
+            if !verify_password(&password, &u.password_hash).await {
+                return Err(ApiError::bad("Wrong password"));
+            }
+            u
+        }
+        None => {
+            // Fallback to LDAP if configured.
+            match crate::ldap::authenticate(&pool, &username, &password).await {
+                Ok(Some(u)) => u,
+                Ok(None) => return Err(ApiError::bad("User not exist")),
+                Err(e) => {
+                    log::warn!("ldap auth error: {e:#}");
+                    return Err(ApiError::bad("User not exist"));
+                }
+            }
+        }
+    };
+    if user.status == 0 {
+        return Err(ApiError::bad("Account is disabled"));
+    }
+    if user.status < 0 {
+        return Err(ApiError::bad("Account is not verified"));
+    }
+    if user.tfa_enabled && !user.tfa_secret.is_empty() {
+        // Ask for TOTP.
+        let secret = rand_token(24);
+        sqlx::query("INSERT OR REPLACE INTO tfa_pending (secret, user_id, created_at) VALUES (?, ?, ?)")
+            .bind(&secret)
+            .bind(user.id)
+            .bind(now())
+            .execute(&pool)
+            .await?;
+        return Ok(Json(json!({
+            "access_token": Value::Null,
+            "type": "email_check",
+            "tfa_type": "tfa_check",
+            "secret": secret,
+            "user": {
+                "name": user.name,
+                "display_name": user.display_name,
+                "email": user.email,
+                "status": user.status,
+                "info": {},
+            }
+        }))
+        .into_response());
+    }
+    finish_login(&pool, &mut user, &v).await
+}
+
+async fn login_second_step(pool: &SqlitePool, v: Value) -> ApiResult<Response> {
+    let secret = sv(&v, "secret");
+    let username = sv(&v, "username");
+    let code = {
+        let c = sv(&v, "tfaCode");
+        if c.is_empty() { sv(&v, "verificationCode") } else { c }
+    };
+    let Some((user_id, created_at)) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT user_id, created_at FROM tfa_pending WHERE secret = ?",
+    )
+    .bind(&secret)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Err(ApiError::bad("Verification expired, please retry"));
+    };
+    if now() - created_at > 600 {
+        return Err(ApiError::bad("Verification expired, please retry"));
+    }
+    let mut user = user_by_id(pool, user_id)
+        .await?
+        .ok_or_else(|| ApiError::bad("User not exist"))?;
+    if !username.is_empty() && !username.eq_ignore_ascii_case(&user.name) {
+        return Err(ApiError::bad("User not exist"));
+    }
+    let Some(sec) = crate::totp::from_base32(&user.tfa_secret) else {
+        return Err(ApiError::bad("2FA is not configured"));
+    };
+    if !crate::totp::verify(&sec, &code) {
+        return Err(ApiError::bad("Wrong code"));
+    }
+    sqlx::query("DELETE FROM tfa_pending WHERE secret = ?")
+        .bind(&secret)
+        .execute(pool)
+        .await?;
+    if user.status == 0 {
+        return Err(ApiError::bad("Account is disabled"));
+    }
+    finish_login(pool, &mut user, &v).await
+}
+
+pub async fn finish_login(pool: &SqlitePool, user: &mut User, v: &Value) -> ApiResult<Response> {
+    let device_id = sv(v, "id");
+    let uuid = sv(v, "uuid");
+    bind_device(pool, user.id, &device_id, &uuid).await;
+    let t = now();
+    sqlx::query("UPDATE users SET last_login_at = ? WHERE id = ?")
+        .bind(t)
+        .bind(user.id)
+        .execute(pool)
+        .await?;
+    // Record a login event in the audit stream (best effort).
+    let _ = sqlx::query(
+        "INSERT INTO audits (guid, ts, kind, device_id, action, data, user_id) VALUES (?, ?, 'login', ?, 'login', ?, ?)",
+    )
+    .bind(crate::util::new_guid())
+    .bind(t)
+    .bind(&device_id)
+    .bind(json!({"user": user.name, "device_info": v.get("deviceInfo").cloned().unwrap_or(Value::Null), "ip": ""}).to_string())
+    .bind(user.id)
+    .execute(pool)
+    .await;
+    let token = create_token(pool, user.id, &device_id, &uuid).await?;
+    Ok(Json(json!({
+        "access_token": token,
+        "type": "access_token",
+        "tfa_type": "",
+        "secret": "",
+        "user": user.payload(),
+    }))
+    .into_response())
+}
+
+/// POST /api/currentUser
+pub async fn current_user(State(pool): State<SqlitePool>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let user = auth_user(&pool, &headers).await?;
+    Ok(Json(user.payload()))
+}
+
+/// POST /api/logout
+pub async fn logout(State(pool): State<SqlitePool>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    if let Some(tok) = crate::auth::bearer(&headers) {
+        let hash = crate::util::sha256_hex(tok.as_bytes());
+        let _ = sqlx::query("DELETE FROM auth_tokens WHERE token_hash = ?")
+            .bind(&hash)
+            .execute(&pool)
+            .await;
+    }
+    Ok(Json(json!({})))
+}
+
+// ---------------------------------------------------------------------------
+// OIDC endpoints
+// ---------------------------------------------------------------------------
+
+/// POST /api/oidc/auth  {op, id, uuid, deviceInfo, apiDomain}
+pub async fn oidc_auth(State(pool): State<SqlitePool>, body: String) -> ApiResult<Json<Value>> {
+    let v = parse_body(&body);
+    crate::oidc::start(&pool, &v).await.map(Json)
+}
+
+/// GET /api/oidc/auth-query?code=&id=&uuid=
+pub async fn oidc_auth_query(
+    State(pool): State<SqlitePool>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let code = q.get("code").cloned().unwrap_or_default();
+    crate::oidc::query(&pool, &code).await.map(Json)
+}
+
+/// GET /api/oidc/callback?state=&code=
+pub async fn oidc_callback(
+    State(pool): State<SqlitePool>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    match crate::oidc::callback(&pool, &q).await {
+        Ok(()) => Html(
+            "<html><body style=\"font-family:sans-serif;text-align:center;padding-top:60px\">\
+             <h2>Login complete</h2><p>You can close this window and return to RustDesk.</p></body></html>",
+        )
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Html(format!(
+                "<html><body style=\"font-family:sans-serif;text-align:center;padding-top:60px\">\
+                 <h2>Login failed</h2><p>{}</p></body></html>",
+                e.msg.replace('<', "&lt;")
+            )),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/version and /api/test / /api/health
+pub async fn version() -> Json<Value> {
+    Json(json!({"version": env!("CARGO_PKG_VERSION"), "product": "rustdesk-pro (rustdesk-suite)"}))
+}
+
+pub async fn health(State(pool): State<SqlitePool>) -> Json<Value> {
+    let devices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices").fetch_one(&pool).await.unwrap_or(0);
+    Json(json!({"ok": true, "devices": devices, "site_name": setting(&pool, "site_name").await.unwrap_or_default()}))
+}

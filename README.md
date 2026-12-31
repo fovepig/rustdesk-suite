@@ -45,11 +45,32 @@ cd deploy && docker compose up -d
 客户端配置：ID 服务器=`<host>`，中继=`<host>`，Key=`hbbs 的 id_ed25519.pub`，
 API 服务器（控制面）=`http://<host>:21114`（HTTPS 反代时填 https 地址）。
 
-## 与官方 RustDesk Server Pro 的关系
+## 与官方 RustDesk Server Pro 的关系（含 1.8.8 实测分析）
 
-官方 Pro 闭源收费（[rustdesk-server-pro](https://github.com/rustdesk/rustdesk-server-pro)
-仓库只有安装脚本，二进制不开源）。本仓库 `pro/` 是对照其**公开 API 协议**独立实现的
-兼容控制面，目标：功能不少、体验一致；不包含任何官方 Pro 的代码或二进制。
+官方 Pro 闭源收费：[rustdesk-server-pro](https://github.com/rustdesk/rustdesk-server-pro)
+仓库只有安装脚本（install/update/uninstall + SLA），运行时装的是 Releases 里的预编译二进制
+（本仓库分析对象：`rustdesk-server-linux-amd64` v1.8.8，2026-11-19）。在 PVE VM 上实测：
+
+- hbbs-pro 单二进制内嵌 API（21114）+ 内置 UmiJS Web 控制台（`/static/`，27 个页面 chunk）
+  + 地址簿模块（ab.rs）+ 团队（team.rs）；**无 license 也能启动并登录**（admin/test1234），
+  但地址簿写操作等会返回 `{"error":"License is not set"}`。
+- 启动日志暴露的服务端开关：`DEPLOYMENT_REQUIRED`（设备必须经 API 部署才能注册）、
+  `ACCESS_REQUIRE_LOGIN`、`ONLY_ADMIN_ACCESS_UNASSIGNED`、`DISABLE_NEW_DEVICE`、
+  `ID_CHANGE_SUPPORT`、`DISABLE_TCP_HTTP_PROXY`、`SYNC_DEVICE_NAME_WITH_HOSTNAME`、
+  `ALLOW_NON_ADMIN_SEE_OTHER_GROUP`、`ONLY_ADMIN_ACCESS_LOGS`、`ENABLE_IP_BLOCKER`、
+  `DISABLE_READ_ACCESSIBLE`、`NEW_USER_ENFORCE_TFA`、`AUDIT_RETENTION_DAYS`、
+  `MAX_TCP_PER_MIN/MAX_UDP_PER_MIN`、`MAX_MESSAGE_KB=2112` 等。
+- 控制台 JS 内 50+ 个管理接口，覆盖：地址簿(含回收站/规则/共享)、角色(admin-roles /
+  control-roles)、审计(conn/file/alarm/console + 远程断开)、策略(strategies/assign/op)、
+  设备/设备组/用户组、SMTP、LDAP、OIDC(settings/reorder/link)、Token、统一密钥对、
+  自定义客户端版本管理、Team、Geo、会话过期、TFA(备用码/强制)、邀请、公告等。
+
+本仓库 `pro/` 是净室独立实现（不包含官方任何代码/二进制），对照**客户端协议**逐条对齐，
+并实现了上表的功能子集（详见 [pro/README.md](pro/README.md) 的“功能清单”对照表）：
+登录/2FA/OIDC/LDAP、多地址簿+共享授权+旧版兼容、设备/分组/策略、心跳下发策略与远程断开、
+审计三件套+活动会话、部署/分配 API、录像、API 令牌、客户端生成器、Web 控制台（10 页）。
+客户端接口契约由 `pro/tests/smoke_test.py` 70+ 断言端到端覆盖。
+
 许可证：AGPL-3.0（同上游 client/server）。
 
 ## 上游同步

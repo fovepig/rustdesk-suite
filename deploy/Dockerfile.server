@@ -1,0 +1,21 @@
+# Builds the open-source server (hbbs / hbbr / rustdesk-utils) from server/
+FROM rust:1.93 AS build
+RUN apt-get update && apt-get install -y --no-install-recommends git pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY server/ /src/server/
+RUN cd server && cargo build --release
+
+FROM debian:bookworm-slim AS server
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/server/target/release/hbbs /usr/bin/hbbs
+COPY --from=build /src/server/target/release/hbbr /usr/bin/hbbr
+COPY --from=build /src/server/target/release/rustdesk-utils /usr/bin/rustdesk-utils
+WORKDIR /data
+VOLUME /data
+# hbbs: 21115 tcp (NAT test) 21116 tcp/udp (rendezvous) 21118 tcp (websocket)
+EXPOSE 21115 21116 21116/udp 21118
+# hbbr: 21117 tcp (relay) 21119 tcp (websocket relay)
+EXPOSE 21117 21119
+CMD ["hbbs"]

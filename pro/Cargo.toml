@@ -1,0 +1,40 @@
+[package]
+name = "rustdesk-pro"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0"
+description = "Open-source reimplementation of the RustDesk Server Pro control plane (REST API + web console)"
+
+[[bin]]
+name = "rustdesk-pro"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tower-http = { version = "0.6", features = ["cors"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
+bcrypt = "0.15"
+rand = "0.8"
+sha2 = "0.10"
+hmac = "0.12"
+sha1 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+log = "0.4"
+env_logger = "0.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+jsonwebtoken = "9"
+ldap3 = "0.11"
+data-encoding = "2"
+urlencoding = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

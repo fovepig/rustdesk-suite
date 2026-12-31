@@ -8,3 +8,4 @@ node_modules/
 pro/data/
 deploy/data/
 .DS_Store
+*.log
