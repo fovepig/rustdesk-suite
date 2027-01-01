@@ -158,6 +158,12 @@ tar xzf rustdesk-server-linux-amd64.tar.gz --strip-components=2 -C data/webui am
   - 去除官方站硬编码：`/static/*.js` 出站时删除页脚 `rustdesk.com` 链接项、把许可证/文档/
     云构建链接改到本项目仓库（releases / 仓库首页），兜底把残余 `rustdesk.com` 全部替换为
     `github.com/<repo>`（含 `web/` 子目录的 Web 客户端 JS）；磁盘文件不改。
+  - 授权：兼容层端点按 `/admin/api/*` 同款 scope 校验（users / devices / groups / strategies /
+    roles / audits / settings / tokens / clientgen / addressbooks）；审计端点叠加
+    `only_admin_access_logs` 闸门；禁止自禁用、删除/降级最后一名管理员。
+  - 2FA 流：`/api/user/tfa/totp/enable` 返回 otpauth URL 字符串，`/verify` 与 `/verify-user`
+    返回 `{success, backup_codes}`；`initialState.user.status_tfa` 驱动账号设置页状态；
+    `verify-user` 未鉴权但按用户限速（10 次/10 分钟）。
   - 官方 admin 角色 `permissions` 为 `module<<8|level` 数组，原样存取并换算成本控制台 scope
     （users/devices/groups/audits/strategies/clientgen/roles）；control 角色 `info:{proto:[..]}`
     原样回显、`status` 0/1 可启停。

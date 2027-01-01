@@ -1,7 +1,7 @@
 //! Compatibility layer for the OFFICIAL RustDesk Server Pro web console ("/api/*" wire format).
 //! Lets the official UmiJS WebUI (served from data/webui via /static/*) talk to our backend.
 //! Our numeric ids are exposed as string "guid"s.
-use crate::auth::{has_scope, hash_password, require_scope};
+use crate::auth::{hash_password, require_scope};
 use crate::model::{device_by_id, set_setting, setting, setting_bool, user_by_id, user_by_name, Device, User};
 use crate::util::{new_guid, now, parse_body, rand_token, sha256_hex, sv, ApiError};
 use axum::extract::{Path, Query, State};
@@ -23,6 +23,20 @@ fn jerr(msg: &str) -> Json<Value> {
 
 async fn op(pool: &SqlitePool, headers: &HeaderMap) -> Result<User, Response> {
     require_scope(pool, headers, "").await.map_err(|e| e.into_response())
+}
+
+/// Like `op()` but requires a specific console scope (same scope names as `/admin/api/*`).
+async fn op_scope(pool: &SqlitePool, headers: &HeaderMap, scope: &str) -> Result<User, Response> {
+    require_scope(pool, headers, scope).await.map_err(|e| e.into_response())
+}
+
+/// Audit endpoints: `audits` scope + the ONLY_ADMIN_ACCESS_LOGS gate (mirrors /api/audit*).
+async fn op_audits(pool: &SqlitePool, headers: &HeaderMap) -> Result<User, Response> {
+    let user = op_scope(pool, headers, "audits").await?;
+    if !user.is_admin && setting_bool(pool, "only_admin_access_logs", false).await {
+        return Err(ApiError::forbidden("Access denied").into_response());
+    }
+    Ok(user)
 }
 
 fn id_of(v: &Value, key: &str) -> Option<i64> {
@@ -293,6 +307,7 @@ pub async fn initial_state(State(pool): State<SqlitePool>, headers: HeaderMap) -
     let mut user_v = user.payload();
     user_v["info"] = json!({ "email_alarm_notification": true });
     user_v["admin_roles"] = json!([]);
+    user_v["status_tfa"] = json!(if user.tfa_enabled { 2 } else { 0 });
     let team = setting(&pool, "team_name").await.unwrap_or_default();
     let team_email = setting(&pool, "team_contact").await.unwrap_or_default();
     let mut out = json!({
@@ -305,7 +320,7 @@ pub async fn initial_state(State(pool): State<SqlitePool>, headers: HeaderMap) -
         "group": { "guid": "1", "name": "Default", "team": "1", "created_at": now() },
         "settings": settings,
     });
-    if user.is_admin || has_scope(&pool, &user, "").await {
+    if user.is_admin {
         // License is validated here on the backend: empty -> official "License is not set"
         // dialog; wrong key -> "Your license is invalid."; matching key -> active "Basic".
         let lic = setting(&pool, "off:LICENSE").await.unwrap_or_default();
@@ -368,8 +383,8 @@ pub async fn names(
         return (StatusCode::BAD_REQUEST, "missing field `table`").into_response();
     };
     let pat = like(q.get("pattern").cloned().unwrap_or_default().as_str());
-    let limit: i64 = q.get("limit").and_then(|x| x.parse().ok()).unwrap_or(10).min(1000);
-    let offset: i64 = q.get("offset").and_then(|x| x.parse().ok()).unwrap_or(0);
+    let limit: i64 = q.get("limit").and_then(|x| x.parse().ok()).unwrap_or(10).clamp(1, 1000);
+    let offset: i64 = q.get("offset").and_then(|x| x.parse().ok()).unwrap_or(0).max(0);
     let typ: i64 = q.get("type").and_then(|x| x.parse().ok()).unwrap_or(0);
     let rows: Vec<String> = match table.as_str() {
         "user" => sqlx::query_scalar("SELECT name FROM users WHERE name LIKE ? ORDER BY name LIMIT ? OFFSET ?")
@@ -407,7 +422,7 @@ pub async fn session_exp_get(State(pool): State<SqlitePool>, headers: HeaderMap)
 
 /// PUT /api/session/exp_time
 pub async fn session_exp_put(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await {
+    if let Err(r) = op_scope(&pool, &headers, "settings").await {
         return r;
     }
     let v = parse_body(&body);
@@ -431,7 +446,7 @@ pub async fn id_change_get(State(pool): State<SqlitePool>, headers: HeaderMap) -
 
 /// PUT /api/id-change-support  (body: JSON boolean string)
 pub async fn id_change_put(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await {
+    if let Err(r) = op_scope(&pool, &headers, "settings").await {
         return r;
     }
     let v = parse_body(&body);
@@ -548,25 +563,25 @@ async fn audits_page(
 }
 
 pub async fn audits_conn(State(pool): State<SqlitePool>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_audits(&pool, &headers).await { return r; }
     audits_page(&pool, "conn", &q).await.into_response()
 }
 pub async fn audits_file(State(pool): State<SqlitePool>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_audits(&pool, &headers).await { return r; }
     audits_page(&pool, "file", &q).await.into_response()
 }
 pub async fn audits_alarm(State(pool): State<SqlitePool>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_audits(&pool, &headers).await { return r; }
     audits_page(&pool, "alarm", &q).await.into_response()
 }
 pub async fn audits_console(State(pool): State<SqlitePool>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_audits(&pool, &headers).await { return r; }
     audits_page(&pool, "console", &q).await.into_response()
 }
 
 /// POST /api/audit/disconnect {audit_guid}
 pub async fn audit_disconnect(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_audits(&pool, &headers).await { return r; }
     let v = parse_body(&body);
     let guid = sv(&v, "audit_guid");
     let row = sqlx::query_as::<_, (String, i64)>("SELECT device_id, ended FROM audits WHERE guid = ?")
@@ -631,7 +646,7 @@ pub async fn user_list(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "users").await { return r; }
     let current: i64 = q.get("current").and_then(|x| x.parse().ok()).filter(|n| *n >= 1).unwrap_or(1);
     let page_size: i64 = q.get("pageSize").and_then(|x| x.parse().ok()).filter(|n| *n >= 1).unwrap_or(10).min(1000);
     let rows = sqlx::query("SELECT * FROM users ORDER BY id").fetch_all(&pool).await.unwrap_or_default();
@@ -740,7 +755,7 @@ fn admin_role_name_of(v: &Value) -> String {
 
 /// POST /api/user  (create)
 pub async fn user_create(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "users").await { return r; }
     let v = parse_body(&body);
     let name = sv(&v, "name").trim().to_string();
     if name.is_empty() || name.len() > 64 || name.contains(' ') {
@@ -800,7 +815,7 @@ pub async fn user_create(State(pool): State<SqlitePool>, headers: HeaderMap, bod
 
 /// PUT /api/user  (update; body includes guid + changed fields)
 pub async fn user_update(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    let me = match op_scope(&pool, &headers, "users").await { Ok(u) => u, Err(r) => return r };
     let v = parse_body(&body);
     let Some(id) = id_of(&v, "guid") else { return jerr("missing guid").into_response() };
     let Some(mut user) = user_by_id(&pool, id).await.ok().flatten() else { return jerr("User not found").into_response() };
@@ -824,12 +839,23 @@ pub async fn user_update(State(pool): State<SqlitePool>, headers: HeaderMap, bod
         }
     }
     if v.get("status").is_some() {
+        let st = crate::util::si(&v, "status");
+        if st == 0 && id == me.id {
+            return jerr("Cannot disable yourself").into_response();
+        }
         let _ = sqlx::query("UPDATE users SET status = ?, updated_at = ? WHERE id = ?")
-            .bind(crate::util::si(&v, "status")).bind(t).bind(id).execute(&pool).await;
+            .bind(st).bind(t).bind(id).execute(&pool).await;
     }
     if v.get("is_admin").is_some() {
+        let make_admin = crate::util::sb(&v, "is_admin");
+        if !make_admin && user.is_admin {
+            let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_admin = 1").fetch_one(&pool).await.unwrap_or(0);
+            if admins <= 1 {
+                return jerr("Cannot demote the last admin").into_response();
+            }
+        }
         let _ = sqlx::query("UPDATE users SET is_admin = ?, updated_at = ? WHERE id = ?")
-            .bind(if crate::util::sb(&v, "is_admin") { 1i64 } else { 0i64 }).bind(t).bind(id).execute(&pool).await;
+            .bind(if make_admin { 1i64 } else { 0i64 }).bind(t).bind(id).execute(&pool).await;
     }
     if let Some(name) = v.get("strategy_name").and_then(|x| x.as_str()) {
         let sid = find_strategy(&pool, name).await;
@@ -874,10 +900,18 @@ pub async fn user_update(State(pool): State<SqlitePool>, headers: HeaderMap, bod
 
 /// DELETE /api/user/{id}
 pub async fn user_delete(State(pool): State<SqlitePool>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    let me = match op(&pool, &headers).await { Ok(u) => u, Err(r) => return r };
+    let me = match op_scope(&pool, &headers, "users").await { Ok(u) => u, Err(r) => return r };
     let Some(uid) = id.trim().parse::<i64>().ok() else { return jerr("User not found").into_response() };
     if uid == me.id {
         return jerr("Cannot delete yourself").into_response();
+    }
+    if let Some(target) = user_by_id(&pool, uid).await.ok().flatten() {
+        if target.is_admin {
+            let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_admin = 1").fetch_one(&pool).await.unwrap_or(0);
+            if admins <= 1 {
+                return jerr("Cannot delete the last admin").into_response();
+            }
+        }
     }
     let _ = sqlx::query("DELETE FROM users WHERE id = ?").bind(uid).execute(&pool).await;
     let _ = sqlx::query("DELETE FROM auth_tokens WHERE user_id = ?").bind(uid).execute(&pool).await;
@@ -888,12 +922,15 @@ pub async fn user_delete(State(pool): State<SqlitePool>, headers: HeaderMap, Pat
 
 /// PUT /api/enable-users {rows:[guid...], disable:bool}
 pub async fn enable_users(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    let me = match op_scope(&pool, &headers, "users").await { Ok(u) => u, Err(r) => return r };
     let v = parse_body(&body);
     let disable = crate::util::sb(&v, "disable");
     let status = if disable { 0i64 } else { 1i64 };
     for g in list_of(&v, &["rows", "guids", "users", "ids"]) {
         if let Ok(uid) = g.trim().parse::<i64>() {
+            if disable && uid == me.id {
+                continue;
+            }
             let _ = sqlx::query("UPDATE users SET status = ?, updated_at = ? WHERE id = ?")
                 .bind(status).bind(now()).bind(uid).execute(&pool).await;
         }
@@ -903,7 +940,7 @@ pub async fn enable_users(State(pool): State<SqlitePool>, headers: HeaderMap, bo
 
 /// PUT /api/user/note {rows:[guid...], note}
 pub async fn users_note(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "users").await { return r; }
     let v = parse_body(&body);
     let note = sv(&v, "note");
     for g in list_of(&v, &["rows", "guids", "users", "ids"]) {
@@ -968,7 +1005,7 @@ pub async fn user_delete_session(State(pool): State<SqlitePool>, headers: Header
 
 /// POST /api/user/force-logout {guid? | rows?: [guids]}
 pub async fn user_force_logout(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "users").await { return r; }
     let v = parse_body(&body);
     let mut ids: Vec<i64> = list_of(&v, &["rows", "guids", "users"]).into_iter().filter_map(|s| s.parse().ok()).collect();
     if let Some(g) = id_of(&v, "guid") {
@@ -982,7 +1019,7 @@ pub async fn user_force_logout(State(pool): State<SqlitePool>, headers: HeaderMa
 
 /// GET /api/tokens
 pub async fn tokens_list(State(pool): State<SqlitePool>, headers: HeaderMap) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "tokens").await { return r; }
     let rows = sqlx::query("SELECT id, name, created_at, last_used_at FROM api_tokens ORDER BY id DESC")
         .fetch_all(&pool)
         .await
@@ -1010,7 +1047,7 @@ pub async fn tokens_list(State(pool): State<SqlitePool>, headers: HeaderMap) -> 
 
 /// POST /api/tokens
 pub async fn tokens_create(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "tokens").await { return r; }
     let v = parse_body(&body);
     let name = {
         let n = sv(&v, "name");
@@ -1025,7 +1062,7 @@ pub async fn tokens_create(State(pool): State<SqlitePool>, headers: HeaderMap, b
 
 /// DELETE /api/tokens/{id}
 pub async fn tokens_delete(State(pool): State<SqlitePool>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "tokens").await { return r; }
     if let Ok(rid) = id.trim().parse::<i64>() {
         let _ = sqlx::query("DELETE FROM api_tokens WHERE id = ?").bind(rid).execute(&pool).await;
     }
@@ -1117,7 +1154,7 @@ pub async fn groups_list(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "groups").await { return r; }
     let Some(typ) = q.get("type").and_then(|x| x.parse::<i64>().ok()) else {
         return jerr("Invalid group type: None").into_response();
     };
@@ -1146,7 +1183,7 @@ fn group_type_of(v: &Value, q: &HashMap<String, String>) -> i64 {
 
 /// POST /api/group  {name, note?, type?}  (type 0 = user group, 1 = device group)
 pub async fn group_create(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "groups").await { return r; }
     let v = parse_body(&body);
     let name = sv(&v, "name").trim().to_string();
     if name.is_empty() {
@@ -1183,7 +1220,7 @@ pub async fn group_create(State(pool): State<SqlitePool>, headers: HeaderMap, bo
 
 /// PUT /api/group  {guid, name, note?, strategy_name?, type?}
 pub async fn group_update(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "groups").await { return r; }
     let v = parse_body(&body);
     let Some(guid_s) = v.get("guid").and_then(|x| match x {
         Value::String(s) => Some(s.clone()),
@@ -1221,7 +1258,7 @@ pub async fn group_update(State(pool): State<SqlitePool>, headers: HeaderMap, bo
 
 /// PUT /api/delete-groups  body: [guid...]
 pub async fn delete_groups(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "groups").await { return r; }
     let v = parse_body(&body);
     let gtype: Option<i64> = v.get("type").and_then(|x| x.as_i64());
     for g in list_of(&v, &["rows", "guids", "keys"]) {
@@ -1248,7 +1285,7 @@ pub async fn delete_groups(State(pool): State<SqlitePool>, headers: HeaderMap, b
 
 /// GET /api/user-groups/{guid}
 pub async fn user_group_get(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "groups").await { return r; }
     let Some(gid) = ug_id(&guid) else { return jerr("Cannot find this group.").into_response() };
     let Some(name) = sqlx::query_scalar::<_, String>("SELECT name FROM user_groups WHERE id = ?")
         .bind(gid).fetch_optional(&pool).await.ok().flatten()
@@ -1263,7 +1300,7 @@ pub async fn user_group_get(State(pool): State<SqlitePool>, headers: HeaderMap, 
 
 /// POST /api/user-groups/{guid}  (add users; body users:[guid...] or array)
 pub async fn user_group_add(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "groups").await { return r; }
     let Some(gid) = ug_id(&guid) else { return jerr("Cannot find this group.").into_response() };
     let v = parse_body(&body);
     for g in list_of(&v, &["users", "rows", "guids"]) {
@@ -1277,7 +1314,7 @@ pub async fn user_group_add(State(pool): State<SqlitePool>, headers: HeaderMap, 
 
 /// GET /api/device-groups/{guid}
 pub async fn device_group_get(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "groups").await { return r; }
     let Some(gid) = dg_id(&guid) else { return jerr("Cannot find this group.").into_response() };
     let Some(name) = sqlx::query_scalar::<_, String>("SELECT name FROM device_groups WHERE id = ?")
         .bind(gid).fetch_optional(&pool).await.ok().flatten()
@@ -1292,7 +1329,7 @@ pub async fn device_group_get(State(pool): State<SqlitePool>, headers: HeaderMap
 
 /// POST /api/device-groups/{guid}  (add devices)
 pub async fn device_group_add(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "groups").await { return r; }
     let Some(gid) = dg_id(&guid) else { return jerr("Cannot find this group.").into_response() };
     let v = parse_body(&body);
     for d in list_of(&v, &["devices", "rows", "guids", "peers"]) {
@@ -1304,7 +1341,7 @@ pub async fn device_group_add(State(pool): State<SqlitePool>, headers: HeaderMap
 
 /// DELETE /api/device-groups/{guid}/devices  body devices:[id...]
 pub async fn device_group_remove(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "groups").await { return r; }
     let Some(gid) = dg_id(&guid) else { return jerr("Cannot find this group.").into_response() };
     let v = parse_body(&body);
     for d in list_of(&v, &["devices", "rows", "guids", "peers"]) {
@@ -1320,7 +1357,7 @@ pub async fn device_group_remove(State(pool): State<SqlitePool>, headers: Header
 
 /// PUT /api/peer  {guid, note?, device_name?, device_username?, user_name?, device_group_name?, strategy_name?}
 pub async fn peer_update(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "devices").await { return r; }
     let v = parse_body(&body);
     let Some(id) = v.get("guid").and_then(|x| x.as_str()).map(|s| s.to_string()).filter(|s| !s.is_empty()) else {
         return jerr("missing guid").into_response();
@@ -1374,13 +1411,13 @@ pub async fn peer_update(State(pool): State<SqlitePool>, headers: HeaderMap, bod
 
 /// PUT /api/enable-peers {rows:[guid...], disable:bool} — devices have no disabled flag; accept.
 pub async fn enable_peers(State(pool): State<SqlitePool>, headers: HeaderMap, _body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "devices").await { return r; }
     Json(json!({})).into_response()
 }
 
 /// DELETE /api/devices  body {guids:[...]}
 pub async fn devices_delete_batch(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "devices").await { return r; }
     let v = parse_body(&body);
     for g in list_of(&v, &["guids", "rows", "ids"]) {
         let _ = sqlx::query("DELETE FROM devices WHERE id = ?").bind(&g).execute(&pool).await;
@@ -1390,14 +1427,14 @@ pub async fn devices_delete_batch(State(pool): State<SqlitePool>, headers: Heade
 
 /// DELETE /api/devices/{guid}
 pub async fn device_delete_one(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "devices").await { return r; }
     let _ = sqlx::query("DELETE FROM devices WHERE id = ?").bind(&guid).execute(&pool).await;
     Json(json!({})).into_response()
 }
 
 /// PUT /api/devices/note {rows/guids/ids:[id...], note}
 pub async fn devices_note(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "devices").await { return r; }
     let v = parse_body(&body);
     let note = sv(&v, "note");
     for g in list_of(&v, &["rows", "guids", "ids"]) {
@@ -1438,7 +1475,7 @@ async fn ensure_default_strategy(pool: &SqlitePool) -> Option<i64> {
 
 /// GET /api/strategies -> [{guid,name,status,peer_count}]
 pub async fn strategies_list(State(pool): State<SqlitePool>, headers: HeaderMap) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "strategies").await { return r; }
     let _ = ensure_default_strategy(&pool).await;
     let rows = sqlx::query("SELECT id, name, enabled FROM strategies ORDER BY id").fetch_all(&pool).await.unwrap_or_default();
     let mut data: Vec<Value> = Vec::new();
@@ -1461,7 +1498,7 @@ pub async fn strategies_list(State(pool): State<SqlitePool>, headers: HeaderMap)
 
 /// GET /api/strategy?guid=
 pub async fn strategy_get(State(pool): State<SqlitePool>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "strategies").await { return r; }
     let guid = q.get("guid").cloned().unwrap_or_default();
     let Ok(id) = guid.trim().parse::<i64>() else { return jerr("Strategy not found").into_response() };
     let row = sqlx::query("SELECT id, name, config_options, extra, updated_at FROM strategies WHERE id = ?")
@@ -1489,13 +1526,15 @@ pub async fn strategy_update(
     Query(q): Query<HashMap<String, String>>,
     body: String,
 ) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "strategies").await { return r; }
     let v = parse_body(&body);
     let id = id_of(&v, "guid")
         .or_else(|| q.get("guid").and_then(|x| x.trim().parse::<i64>().ok()));
     let Some(id) = id else { return jerr("Strategy not found").into_response() };
     if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
-        let _ = sqlx::query("UPDATE strategies SET name = ? WHERE id = ?").bind(name.trim()).bind(id).execute(&pool).await;
+        if sqlx::query("UPDATE strategies SET name = ? WHERE id = ?").bind(name.trim()).bind(id).execute(&pool).await.is_err() {
+            return jerr("Strategy already exists").into_response();
+        }
     }
     // Also accept the legacy {options: "{...}"} string form.
     let opts_obj: Value = match v.get("options") {
@@ -1527,7 +1566,7 @@ pub async fn strategy_status(
     Query(q): Query<HashMap<String, String>>,
     body: String,
 ) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "strategies").await { return r; }
     let v = parse_body(&body);
     let id = id_of(&v, "guid")
         .or_else(|| q.get("guid").and_then(|x| x.trim().parse::<i64>().ok()));
@@ -1549,7 +1588,7 @@ pub async fn strategy_status(
 
 /// PUT /api/strategy/op — copy/rename operations from the strategy left menu.
 pub async fn strategy_op(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "strategies").await { return r; }
     let v = parse_body(&body);
     let op_name = {
         let o = sv(&v, "op");
@@ -1601,7 +1640,9 @@ pub async fn strategy_op(State(pool): State<SqlitePool>, headers: HeaderMap, bod
             if let Some(sid) = src {
                 let target = if new_name.is_empty() { name.clone() } else { new_name.clone() };
                 if !target.is_empty() {
-                    let _ = sqlx::query("UPDATE strategies SET name = ?, updated_at = ? WHERE id = ?").bind(&target).bind(t).bind(sid).execute(&pool).await;
+                    if sqlx::query("UPDATE strategies SET name = ?, updated_at = ? WHERE id = ?").bind(&target).bind(t).bind(sid).execute(&pool).await.is_err() {
+                        return jerr("Strategy already exists").into_response();
+                    }
                 }
             }
         }
@@ -1620,15 +1661,26 @@ pub async fn strategy_op(State(pool): State<SqlitePool>, headers: HeaderMap, bod
 
 /// POST /api/strategies/assign — {strategy: name|guid, devices?: [guid], users?: [guid], groups?: [guid]}
 pub async fn strategies_assign(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "strategies").await { return r; }
     let v = parse_body(&body);
     let strategy_ref = sv(&v, "strategy");
     let sid: Option<i64> = if strategy_ref.trim().is_empty() {
         None
-    } else if let Ok(id) = strategy_ref.trim().parse::<i64>() {
-        Some(id)
     } else {
-        find_strategy(&pool, &strategy_ref).await
+        let found: Option<i64> = if let Ok(id) = strategy_ref.trim().parse::<i64>() {
+            sqlx::query_scalar::<_, i64>("SELECT id FROM strategies WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&pool)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            find_strategy(&pool, &strategy_ref).await
+        };
+        match found {
+            Some(id) => Some(id),
+            None => return jerr("Strategy not found").into_response(),
+        }
     };
     for g in list_of(&v, &["devices", "peers"]) {
         let _ = sqlx::query("UPDATE devices SET strategy_id = ?, updated_at = ? WHERE id = ?").bind(sid).bind(now()).bind(&g).execute(&pool).await;
@@ -1648,7 +1700,7 @@ pub async fn strategies_assign(State(pool): State<SqlitePool>, headers: HeaderMa
 
 /// GET /api/strategy/options — JSON string with the 27 default config option keys.
 pub async fn strategy_options(State(pool): State<SqlitePool>, headers: HeaderMap) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "strategies").await { return r; }
     let mut map = Map::new();
     for k in DEFAULT_STRATEGY_OPTIONS {
         map.insert(k.to_string(), json!(""));
@@ -1662,11 +1714,11 @@ pub async fn strategy_options(State(pool): State<SqlitePool>, headers: HeaderMap
 // ---------------------------------------------------------------------------
 
 pub async fn admin_roles_list(State(pool): State<SqlitePool>, headers: HeaderMap) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     roles_list_impl(&pool, "admin").await.into_response()
 }
 pub async fn control_roles_list(State(pool): State<SqlitePool>, headers: HeaderMap) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     roles_list_impl(&pool, "control").await.into_response()
 }
 
@@ -1782,11 +1834,11 @@ async fn role_get_impl(pool: &SqlitePool, kind: &str, guid: &str) -> Json<Value>
 }
 
 pub async fn admin_role_get(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     role_get_impl(&pool, "admin", &guid).await.into_response()
 }
 pub async fn control_role_get(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     role_get_impl(&pool, "control", &guid).await.into_response()
 }
 
@@ -1826,11 +1878,11 @@ async fn role_create_impl(pool: &SqlitePool, kind: &str, body: &str) -> Json<Val
 }
 
 pub async fn admin_role_create(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     role_create_impl(&pool, "admin", &body).await.into_response()
 }
 pub async fn control_role_create(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     role_create_impl(&pool, "control", &body).await.into_response()
 }
 
@@ -1889,12 +1941,12 @@ async fn role_update_impl(pool: &SqlitePool, kind: &str, id: i64, body: &str) ->
 }
 
 pub async fn admin_role_update(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     let Ok(id) = guid.trim().parse::<i64>() else { return jerr("Role not found").into_response() };
     role_update_impl(&pool, "admin", id, &body).await.into_response()
 }
 pub async fn control_role_update(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     let Ok(id) = guid.trim().parse::<i64>() else { return jerr("Role not found").into_response() };
     role_update_impl(&pool, "control", id, &body).await.into_response()
 }
@@ -1912,7 +1964,7 @@ async fn role_delete_impl(pool: &SqlitePool, kind: &str, id: i64) -> Json<Value>
 
 /// DELETE /api/admin-roles or /api/admin-roles/{guid}
 pub async fn admin_role_delete(State(pool): State<SqlitePool>, headers: HeaderMap, body: String, path: Option<Path<String>>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     let v = parse_body(&body);
     let mut ids: Vec<i64> = list_of(&v, &["rows", "guids", "keys"]).into_iter().filter_map(|s| s.parse().ok()).collect();
     if let Some(g) = id_of(&v, "guid") {
@@ -1937,7 +1989,7 @@ pub async fn admin_role_delete_root(State(pool): State<SqlitePool>, headers: Hea
 }
 
 pub async fn control_role_delete(State(pool): State<SqlitePool>, headers: HeaderMap, body: String, path: Option<Path<String>>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     let v = parse_body(&body);
     let mut ids: Vec<i64> = list_of(&v, &["rows", "guids", "keys"]).into_iter().filter_map(|s| s.parse().ok()).collect();
     if let Some(g) = id_of(&v, "guid") {
@@ -1979,23 +2031,23 @@ async fn role_users_change(pool: &SqlitePool, kind: &str, role_guid: &str, body:
 }
 
 pub async fn admin_role_users_add(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     role_users_change(&pool, "admin", &guid, &body, true).await.into_response()
 }
 pub async fn admin_role_users_remove(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     role_users_change(&pool, "admin", &guid, &body, false).await.into_response()
 }
 pub async fn control_role_users_add(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     role_users_change(&pool, "control", &guid, &body, true).await.into_response()
 }
 pub async fn control_role_users_remove(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     role_users_change(&pool, "control", &guid, &body, false).await.into_response()
 }
 pub async fn control_role_users_remove_root(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     let v = parse_body(&body);
     let role = id_of(&v, "role").or_else(|| id_of(&v, "role_guid"));
     let Some(rid) = role else { return jerr("Role not found").into_response() };
@@ -2010,7 +2062,7 @@ pub async fn control_role_users_remove_root(State(pool): State<SqlitePool>, head
 
 /// PUT /api/control-roles/enable {guids:[...], disable:bool}
 pub async fn control_role_enable(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "roles").await { return r; }
     let v = parse_body(&body);
     let disable = crate::util::sb(&v, "disable");
     for g in list_of(&v, &["guids", "rows", "keys"]) {
@@ -2040,7 +2092,7 @@ pub async fn control_role_enable(State(pool): State<SqlitePool>, headers: Header
 
 /// PUT /api/settings — body: flat map of official setting keys to string values.
 pub async fn settings_put(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     let v = parse_body(&body);
     if let Some(map) = v.as_object() {
         for (k, val) in map {
@@ -2057,7 +2109,7 @@ pub async fn settings_put(State(pool): State<SqlitePool>, headers: HeaderMap, bo
 
 /// GET /api/team/info
 pub async fn team_info_get(State(pool): State<SqlitePool>, headers: HeaderMap) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     let saved = crate::model::json_setting(&pool, "off:team_info").await;
     if saved.is_object() {
         Json(saved).into_response()
@@ -2068,7 +2120,7 @@ pub async fn team_info_get(State(pool): State<SqlitePool>, headers: HeaderMap) -
 
 /// PUT /api/team/info — store team/smtp/ldap blobs for round-trip; mirror SMTP into our smtp setting.
 pub async fn team_info_put(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     let v = parse_body(&body);
     if let Some(smtp) = v.get("smtp") {
         if smtp.is_object() {
@@ -2090,7 +2142,7 @@ pub async fn team_info_put(State(pool): State<SqlitePool>, headers: HeaderMap, b
 
 /// POST /api/smtp/validate — accepts either a full SMTP config or {} (validate stored); returns bool.
 pub async fn smtp_validate(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     let v = parse_body(&body);
     if v.as_object().map(|o| o.is_empty()).unwrap_or(true) {
         return Json(json!(false)).into_response();
@@ -2133,7 +2185,7 @@ pub async fn smtp_validate(State(pool): State<SqlitePool>, headers: HeaderMap, b
 
 /// GET /api/keypair
 pub async fn keypair_get(State(pool): State<SqlitePool>, headers: HeaderMap) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     Json(json!({
         "pri_key": "",
         "pub_key": setting(&pool, "hbbs_public_key").await.unwrap_or_default(),
@@ -2143,7 +2195,7 @@ pub async fn keypair_get(State(pool): State<SqlitePool>, headers: HeaderMap) -> 
 /// POST /api/keypair — reset; PUT — update. The hbbs key lives with hbbs; accept and store the
 /// public key if one is supplied.
 pub async fn keypair_reset(State(pool): State<SqlitePool>, headers: HeaderMap) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     let new_pub = base64_pubkey(&rand_token(32));
     let _ = set_setting(&pool, "hbbs_public_key", &new_pub).await;
     Json(json!({ "pri_key": "", "pub_key": new_pub })).into_response()
@@ -2161,7 +2213,7 @@ fn base64_pubkey(_seed: &str) -> String {
 }
 
 pub async fn keypair_put(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     let v = parse_body(&body);
     if let Some(k) = v.as_str() {
         if !k.is_empty() {
@@ -2173,7 +2225,7 @@ pub async fn keypair_put(State(pool): State<SqlitePool>, headers: HeaderMap, bod
 
 /// GET /api/geo -> saved overrides (array)
 pub async fn geo_list(State(pool): State<SqlitePool>, headers: HeaderMap) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     let saved = crate::model::json_setting(&pool, "off:geo_overrides").await;
     if saved.is_array() {
         Json(saved).into_response()
@@ -2184,7 +2236,7 @@ pub async fn geo_list(State(pool): State<SqlitePool>, headers: HeaderMap) -> Res
 
 /// PUT /api/geo — store overrides (array of {ip_or_domain, latitude, longitude, ...}).
 pub async fn geo_put(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     let v = parse_body(&body);
     let old = crate::model::json_setting(&pool, "off:geo_overrides").await;
     let mut arr = if old.is_array() { old.as_array().cloned().unwrap_or_default() } else { Vec::new() };
@@ -2199,7 +2251,7 @@ pub async fn geo_put(State(pool): State<SqlitePool>, headers: HeaderMap, body: S
 
 /// DELETE /api/geo — body: array of ip_or_domain
 pub async fn geo_delete(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     let v = parse_body(&body);
     let remove = list_of(&v, &["ip_or_domains", "keys", "rows"]);
     let old = crate::model::json_setting(&pool, "off:geo_overrides").await;
@@ -2224,7 +2276,7 @@ pub async fn geofile_get() -> Response {
 
 /// POST /api/execute — body is a JSON string e.g. "reload-geo".
 pub async fn execute(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     let v = parse_body(&body);
     let cmd = match &v {
         Value::String(s) => s.clone(),
@@ -2241,7 +2293,7 @@ pub async fn execute(State(pool): State<SqlitePool>, headers: HeaderMap, body: S
 // ---------------------------------------------------------------------------
 
 pub async fn oidc_settings_get(State(pool): State<SqlitePool>, headers: HeaderMap) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     let rows = sqlx::query("SELECT name, issuer, client_id, client_secret, scopes, enabled FROM oidc_providers ORDER BY id")
         .fetch_all(&pool)
         .await
@@ -2263,14 +2315,21 @@ pub async fn oidc_settings_get(State(pool): State<SqlitePool>, headers: HeaderMa
     Json(json!({ "trusted_origins": [], "use_avatar": true, "providers": providers })).into_response()
 }
 
-/// PUT /api/oidc/settings — replace providers from payload.providers (or array)
+/// PUT /api/oidc/settings — replace providers from payload.providers (or array). Masked
+/// ("********") or empty client_secret values keep the previously stored secret.
 pub async fn oidc_settings_put(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     let v = parse_body(&body);
     let Some(arr) = v.get("providers").and_then(|x| x.as_array()).cloned() else {
         return Json(json!({})).into_response();
     };
-    // Replace-all with upsert-by-name preserving masked secrets.
+    let old: HashMap<String, String> = sqlx::query("SELECT name, client_secret FROM oidc_providers")
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| (r.get::<String, _>("name"), r.get::<String, _>("client_secret")))
+        .collect();
     let _ = sqlx::query("DELETE FROM oidc_providers").execute(&pool).await;
     for p in arr {
         let name = sv(&p, "name").trim().to_string();
@@ -2285,26 +2344,38 @@ pub async fn oidc_settings_put(State(pool): State<SqlitePool>, headers: HeaderMa
             let s = sv(&p, "scopes");
             if s.is_empty() { "openid profile email".to_string() } else { s }
         };
-        let _ = sqlx::query("INSERT OR REPLACE INTO oidc_providers (name, issuer, client_id, client_secret, scopes, enabled) VALUES (?, ?, ?, ?, ?, 1)")
+        let mut secret = sv(&p, "client_secret");
+        if secret.is_empty() || secret == "********" {
+            if let Some(s) = old.get(&name) {
+                secret = s.clone();
+            }
+        }
+        let enabled = p
+            .get("enabled")
+            .map(|x| x.as_bool().unwrap_or_else(|| truthy(x.as_str().unwrap_or(""))))
+            .unwrap_or(true);
+        let _ = sqlx::query("INSERT OR REPLACE INTO oidc_providers (name, issuer, client_id, client_secret, scopes, enabled) VALUES (?, ?, ?, ?, ?, ?)")
             .bind(&name)
             .bind(&issuer)
             .bind(sv(&p, "client_id"))
-            .bind(sv(&p, "client_secret"))
+            .bind(&secret)
             .bind(&scopes)
+            .bind(if enabled { 1i64 } else { 0i64 })
             .execute(&pool)
             .await;
     }
     Json(json!({})).into_response()
 }
 
+
 pub async fn oidc_settings_delete(State(pool): State<SqlitePool>, headers: HeaderMap, Path(name): Path<String>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     let _ = sqlx::query("DELETE FROM oidc_providers WHERE name = ?").bind(&name).execute(&pool).await;
     Json(json!({})).into_response()
 }
 
 pub async fn oidc_settings_reorder(State(pool): State<SqlitePool>, headers: HeaderMap, _body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "settings").await { return r; }
     Json(json!({})).into_response()
 }
 
@@ -2332,7 +2403,7 @@ pub async fn oidc_link(State(pool): State<SqlitePool>, headers: HeaderMap, body:
 
 /// POST /api/invite — create user + invite link/email: accept {name,email,...} or {guid}.
 pub async fn invite(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "users").await { return r; }
     let v = parse_body(&body);
     let email = sv(&v, "email").trim().to_string();
     let mut user_id = id_of(&v, "guid").or_else(|| id_of(&v, "user_id"));
@@ -2392,7 +2463,7 @@ pub async fn ab_rules_list(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "addressbooks").await { return r; }
     if q.get("ab").map(|s| s.is_empty()).unwrap_or(true) {
         return jerr("missing ab").into_response();
     }
@@ -2400,21 +2471,21 @@ pub async fn ab_rules_list(
 }
 
 pub async fn ab_rule_add(State(pool): State<SqlitePool>, headers: HeaderMap, _body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "addressbooks").await { return r; }
     Json(json!({})).into_response()
 }
 pub async fn ab_rule_update(State(pool): State<SqlitePool>, headers: HeaderMap, _body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "addressbooks").await { return r; }
     Json(json!({})).into_response()
 }
 pub async fn ab_rules_delete(State(pool): State<SqlitePool>, headers: HeaderMap, _body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "addressbooks").await { return r; }
     Json(json!({})).into_response()
 }
 
 /// PUT /api/ab/password — batch set password for peers
 pub async fn ab_peers_password(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "addressbooks").await { return r; }
     let v = parse_body(&body);
     let ab = sv(&v, "ab");
     let password = sv(&v, "password");
@@ -2430,7 +2501,7 @@ pub async fn ab_peers_password(State(pool): State<SqlitePool>, headers: HeaderMa
 
 /// PUT /api/ab/peers/note — batch set note
 pub async fn ab_peers_note(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "addressbooks").await { return r; }
     let v = parse_body(&body);
     let ab = sv(&v, "ab");
     let note = sv(&v, "note");
@@ -2446,7 +2517,7 @@ pub async fn ab_peers_note(State(pool): State<SqlitePool>, headers: HeaderMap, b
 
 /// PUT /api/ab/peers/tag — batch add/remove tag
 pub async fn ab_peers_tag(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "addressbooks").await { return r; }
     let v = parse_body(&body);
     let ab = sv(&v, "ab");
     let tag = sv(&v, "tag");
@@ -2478,12 +2549,13 @@ pub async fn ab_peers_tag(State(pool): State<SqlitePool>, headers: HeaderMap, bo
 
 /// DELETE /api/ab/peer/guid/{ab} — delete peers by their guid list (same ids for us)
 pub async fn ab_peers_delete_by_guid(State(pool): State<SqlitePool>, headers: HeaderMap, Path(ab): Path<String>, body: String) -> Response {
+    if let Err(r) = op_scope(&pool, &headers, "addressbooks").await { return r; }
     crate::api_ab::ab_peer_delete(State(pool), headers, Path(ab), body).await.map(|s| s.into_response()).unwrap_or_else(|e| e.into_response())
 }
 
 // recycle bin (mapped onto our ab_bin table: id, ab_guid, peer_id, data, deleted_at)
 pub async fn ab_bin_restore_compat(State(pool): State<SqlitePool>, headers: HeaderMap, Path(ab): Path<String>, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "addressbooks").await { return r; }
     let v = parse_body(&body);
     for id in list_of(&v, &["rows", "ids", "guids", "peers"]) {
         let row = sqlx::query("SELECT id FROM ab_bin WHERE ab_guid = ? AND peer_id = ? ORDER BY id DESC LIMIT 1")
@@ -2515,7 +2587,7 @@ pub async fn ab_bin_restore_compat(State(pool): State<SqlitePool>, headers: Head
 }
 
 pub async fn ab_bin_delete_compat(State(pool): State<SqlitePool>, headers: HeaderMap, Path(ab): Path<String>, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "addressbooks").await { return r; }
     let v = parse_body(&body);
     for id in list_of(&v, &["rows", "ids", "guids", "peers"]) {
         let _ = sqlx::query("DELETE FROM ab_bin WHERE ab_guid = ? AND peer_id = ?").bind(&ab).bind(&id).execute(&pool).await;
@@ -2524,14 +2596,14 @@ pub async fn ab_bin_delete_compat(State(pool): State<SqlitePool>, headers: Heade
 }
 
 pub async fn ab_bin_empty_compat(State(pool): State<SqlitePool>, headers: HeaderMap, Path(ab): Path<String>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "addressbooks").await { return r; }
     let _ = sqlx::query("DELETE FROM ab_bin WHERE ab_guid = ?").bind(&ab).execute(&pool).await;
     Json(json!({})).into_response()
 }
 
 /// GET /api/ab/shared/profile/{ab}
 pub async fn ab_shared_profile_get(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "addressbooks").await { return r; }
     let row = sqlx::query("SELECT * FROM ab_profiles WHERE guid = ?").bind(&guid).fetch_optional(&pool).await.ok().flatten();
     let Some(r) = row else { return jerr("Profile not found").into_response() };
     let owner_id: i64 = r.get("owner_id");
@@ -2549,7 +2621,7 @@ pub async fn ab_shared_profile_get(State(pool): State<SqlitePool>, headers: Head
 
 /// POST /api/ab/shared/add {name, owner?, note?, info?, rule?}
 pub async fn ab_shared_add(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    let me = match op(&pool, &headers).await { Ok(u) => u, Err(r) => return r };
+    let me = match op_scope(&pool, &headers, "addressbooks").await { Ok(u) => u, Err(r) => return r };
     let v = parse_body(&body);
     let name = sv(&v, "name").trim().to_string();
     if name.is_empty() {
@@ -2575,7 +2647,7 @@ pub async fn ab_shared_add(State(pool): State<SqlitePool>, headers: HeaderMap, b
 
 /// PUT /api/ab/shared/update/profile {guid, name?, note?, info?, pwd?/password?}
 pub async fn ab_shared_update(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "addressbooks").await { return r; }
     let v = parse_body(&body);
     let guid = sv(&v, "guid");
     if guid.is_empty() {
@@ -2598,7 +2670,7 @@ pub async fn ab_shared_update(State(pool): State<SqlitePool>, headers: HeaderMap
 
 /// DELETE /api/ab/shared — body array of guids
 pub async fn ab_shared_delete(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "addressbooks").await { return r; }
     let v = parse_body(&body);
     let mut guids = list_of(&v, &["rows", "guids", "keys"]);
     if let Some(g) = v.get("guid").and_then(|x| x.as_str()) {
@@ -2618,7 +2690,7 @@ pub async fn ab_shared_delete(State(pool): State<SqlitePool>, headers: HeaderMap
 // ---------------------------------------------------------------------------
 
 pub async fn custom_clients_list(State(pool): State<SqlitePool>, headers: HeaderMap) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "clientgen").await { return r; }
     let rows = sqlx::query("SELECT * FROM custom_clients ORDER BY id DESC").fetch_all(&pool).await.unwrap_or_default();
     let data: Vec<Value> = rows
         .iter()
@@ -2641,7 +2713,7 @@ pub async fn custom_clients_version() -> Response {
 }
 
 pub async fn custom_client_get(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "clientgen").await { return r; }
     let Ok(id) = guid.trim().parse::<i64>() else { return jerr("Custom client not found").into_response() };
     let row = sqlx::query("SELECT * FROM custom_clients WHERE id = ?").bind(id).fetch_optional(&pool).await.ok().flatten();
     let Some(r) = row else { return jerr("Custom client not found").into_response() };
@@ -2657,7 +2729,7 @@ pub async fn custom_client_get(State(pool): State<SqlitePool>, headers: HeaderMa
 }
 
 pub async fn custom_client_create(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "clientgen").await { return r; }
     let v = parse_body(&body);
     let name = sv(&v, "name").trim().to_string();
     if name.is_empty() {
@@ -2673,7 +2745,7 @@ pub async fn custom_client_create(State(pool): State<SqlitePool>, headers: Heade
 }
 
 pub async fn custom_client_update(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "clientgen").await { return r; }
     let Ok(id) = guid.trim().parse::<i64>() else { return jerr("Custom client not found").into_response() };
     let v = parse_body(&body);
     if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
@@ -2687,7 +2759,7 @@ pub async fn custom_client_update(State(pool): State<SqlitePool>, headers: Heade
 }
 
 pub async fn custom_client_delete(State(pool): State<SqlitePool>, headers: HeaderMap, Path(guid): Path<String>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "clientgen").await { return r; }
     if let Ok(id) = guid.trim().parse::<i64>() {
         let _ = sqlx::query("DELETE FROM custom_clients WHERE id = ?").bind(id).execute(&pool).await;
     }
@@ -2695,7 +2767,7 @@ pub async fn custom_client_delete(State(pool): State<SqlitePool>, headers: Heade
 }
 
 pub async fn custom_client_action(State(pool): State<SqlitePool>, headers: HeaderMap, Path((guid, action)): Path<(String, String)>) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "clientgen").await { return r; }
     log::info!("compat custom-client action: {guid}/{action}");
     Json(json!({ "status": "ok" })).into_response()
 }
@@ -2704,10 +2776,24 @@ pub async fn custom_client_action(State(pool): State<SqlitePool>, headers: Heade
 // TFA / verification (minimal)
 // ---------------------------------------------------------------------------
 
-/// POST /api/user/tfa/totp/enable — generate a pending TOTP secret for the current user.
+/// POST /api/user/tfa/totp/enable {tfa_code?} — start TOTP setup. The official console
+/// expects the otpauth:// URL as a plain JSON string. With `tfa_code` (Renew 2FA flow) the
+/// current TOTP code must verify first.
 pub async fn tfa_enable(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
     let user = match op(&pool, &headers).await { Ok(u) => u, Err(r) => return r };
-    let _ = parse_body(&body);
+    let v = parse_body(&body);
+    let code = {
+        let c = sv(&v, "tfa_code");
+        if c.is_empty() { sv(&v, "code") } else { c }
+    };
+    if !code.trim().is_empty() && !user.tfa_secret.is_empty() {
+        let ok = crate::totp::from_base32(&user.tfa_secret)
+            .map(|sec| crate::totp::verify(&sec, code.trim()))
+            .unwrap_or(false);
+        if !ok {
+            return jerr("Can't verify the code").into_response();
+        }
+    }
     let secret = crate::totp::new_secret();
     let b32 = crate::totp::base32(&secret);
     let issuer = {
@@ -2716,29 +2802,33 @@ pub async fn tfa_enable(State(pool): State<SqlitePool>, headers: HeaderMap, body
     };
     let uri = crate::totp::otpauth_uri(&issuer, &user.name, &secret);
     let _ = set_setting(&pool, &format!("tfa_pending:{}", user.id), &b32).await;
-    Json(json!({ "secret": b32, "qr_code_url": uri, "url": uri })).into_response()
+    Json(json!(uri)).into_response()
 }
 
-/// POST /api/user/tfa/totp/verify {code} — verify & activate TOTP for the current user.
+/// POST /api/user/tfa/totp/verify {tfa_code|code} — activate TOTP. Official response:
+/// `{"success": true, "backup_codes": [...]}` (or success:false on a wrong code).
 pub async fn tfa_verify(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
     let user = match op(&pool, &headers).await { Ok(u) => u, Err(r) => return r };
     let v = parse_body(&body);
     let code = {
-        let c = sv(&v, "code");
-        if c.is_empty() { sv(&v, "tfa_code") } else { c }
+        let c = sv(&v, "tfa_code");
+        if c.is_empty() { sv(&v, "code") } else { c }
     };
     let pending = setting(&pool, &format!("tfa_pending:{}", user.id)).await.unwrap_or_default();
     if pending.is_empty() {
-        return jerr("No pending TOTP setup").into_response();
+        return Json(json!({ "success": false })).into_response();
     }
-    let Some(sec) = crate::totp::from_base32(&pending) else { return jerr("Invalid secret").into_response() };
-    if !crate::totp::verify(&sec, &code) {
-        return jerr("Wrong code").into_response();
+    let ok = crate::totp::from_base32(&pending)
+        .map(|sec| crate::totp::verify(&sec, code.trim()))
+        .unwrap_or(false);
+    if !ok {
+        return Json(json!({ "success": false })).into_response();
     }
     let _ = sqlx::query("UPDATE users SET tfa_secret = ?, tfa_enabled = 1, updated_at = ? WHERE id = ?")
         .bind(&pending).bind(now()).bind(user.id).execute(&pool).await;
     let _ = set_setting(&pool, &format!("tfa_pending:{}", user.id), "").await;
-    Json(json!({})).into_response()
+    let codes = crate::auth::generate_backup_codes(&pool, user.id, 8).await.unwrap_or_default();
+    Json(json!({ "success": true, "backup_codes": codes })).into_response()
 }
 
 /// PUT /api/user/tfa/totp/disable {code?}
@@ -2771,7 +2861,7 @@ pub async fn tfa_backup_codes(
 
 /// PUT /api/user/tfa/totp/enforce {guid, enforce?} — admin forces TFA for a user (we just track).
 pub async fn tfa_enforce(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "users").await { return r; }
     let v = parse_body(&body);
     if let Some(uid) = id_of(&v, "guid").or_else(|| id_of(&v, "user_id")) {
         let _ = set_setting(&pool, &format!("tfa_enforce:{uid}"), if crate::util::sb(&v, "enforce") { "1" } else { "0" }).await;
@@ -2779,25 +2869,54 @@ pub async fn tfa_enforce(State(pool): State<SqlitePool>, headers: HeaderMap, bod
     Json(json!({})).into_response()
 }
 
-/// POST /api/user/tfa/totp/verify-user {username?, code} — used by login page forced TFA step.
+/// POST /api/user/tfa/totp/verify-user {name|username, tfa_code|code, secret?} — forced-TFA
+/// enrolment from the login page. Unauthenticated by design -> rate limited per user like
+/// the login second step (10 failed codes / 10 min). Official response: {success, backup_codes}.
 pub async fn tfa_verify_user(State(pool): State<SqlitePool>, body: String) -> Response {
     let v = parse_body(&body);
-    let username = sv(&v, "username");
-    let code = {
-        let c = sv(&v, "code");
-        if c.is_empty() { sv(&v, "tfa_code") } else { c }
+    let username = {
+        let n = sv(&v, "username");
+        if n.is_empty() { sv(&v, "name") } else { n }
     };
-    let Some(user) = user_by_name(&pool, &username).await.ok().flatten() else { return jerr("User not exist").into_response() };
-    let Some(sec) = crate::totp::from_base32(&user.tfa_secret) else { return jerr("2FA is not configured").into_response() };
-    if !crate::totp::verify(&sec, &code) && !crate::auth::verify_backup_code(&pool, user.id, &code).await {
-        return jerr("Wrong code").into_response();
+    let code = {
+        let c = sv(&v, "tfa_code");
+        if c.is_empty() { sv(&v, "code") } else { c }
+    };
+    let Some(user) = user_by_name(&pool, username.trim()).await.ok().flatten() else {
+        return jerr("User not exist").into_response();
+    };
+    let key = format!("code-user:{}", user.id);
+    if !crate::util::rate_allowed(&key, 10, 600) {
+        return (StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "Too many failed attempts, please try again later" })))
+            .into_response();
     }
-    Json(json!({ "access_token": "", "type": "access_token", "tfa_type": "", "secret": "", "user": user.payload() })).into_response()
+    // Forced-TFA enrolment verifies against the pending secret from the login step;
+    // otherwise fall back to the stored secret / backup codes.
+    let pending = setting(&pool, &format!("tfa_pending:{}", user.id)).await.unwrap_or_default();
+    let secret_b32 = if !pending.is_empty() { pending.clone() } else { user.tfa_secret.clone() };
+    let code_ok = crate::totp::from_base32(&secret_b32)
+        .map(|sec| crate::totp::verify(&sec, code.trim()))
+        .unwrap_or(false)
+        || crate::auth::verify_backup_code(&pool, user.id, &code).await;
+    if !code_ok {
+        crate::util::rate_fail(&key, 600);
+        return Json(json!({ "success": false })).into_response();
+    }
+    crate::util::rate_clear(&key);
+    if !pending.is_empty() {
+        let _ = sqlx::query("UPDATE users SET tfa_secret = ?, tfa_enabled = 1, updated_at = ? WHERE id = ?")
+            .bind(&pending).bind(now()).bind(user.id).execute(&pool).await;
+        let _ = set_setting(&pool, &format!("tfa_pending:{}", user.id), "").await;
+    }
+    let codes = crate::auth::generate_backup_codes(&pool, user.id, 8).await.unwrap_or_default();
+    Json(json!({ "success": true, "backup_codes": codes })).into_response()
 }
+
 
 /// PUT /api/user/disable_login_verification {guid?}
 pub async fn disable_login_verification(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op(&pool, &headers).await { return r; }
+    if let Err(r) = op_scope(&pool, &headers, "users").await { return r; }
     let v = parse_body(&body);
     if let Some(uid) = id_of(&v, "guid").or_else(|| id_of(&v, "user_id")) {
         let _ = set_setting(&pool, &format!("login_verify_disabled:{uid}"), "1").await;
