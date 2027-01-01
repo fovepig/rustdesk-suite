@@ -1,10 +1,9 @@
 //! Host-process endpoints: /api/sysinfo, /api/heartbeat (strategy + disconnect), /api/switch-grant,
 //! and session recording upload (/api/record).
-use crate::model::{device_by_id, json_setting, user_by_name, Device, User};
+use crate::model::{device_by_id, user_by_name, Device};
 use crate::util::{now, parse_body, sanitize_filename, si, sv, ApiError, ApiResult};
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
 use axum::Json;
 use serde_json::{json, Map, Value};
 use sqlx::{Row, SqlitePool};
@@ -14,14 +13,6 @@ fn json_str_array_of_i64(v: &Value) -> Vec<i64> {
     match v {
         Value::Array(a) => a.iter().filter_map(|x| x.as_i64()).collect(),
         _ => Vec::new(),
-    }
-}
-
-fn session_id_str(v: &Value) -> String {
-    match v.get("session_id") {
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::String(s)) => s.clone(),
-        _ => String::new(),
     }
 }
 
@@ -71,7 +62,7 @@ async fn sysinfo_inner(pool: &SqlitePool, body: &str) -> ApiResult<bool> {
     let info_str = info.to_string();
 
     match device_by_id(pool, &id).await? {
-        Some(d) => {
+        Some(_) => {
             sqlx::query(
                 "UPDATE devices SET uuid = CASE WHEN ? <> '' THEN ? ELSE uuid END, username = ?, hostname = ?, os = ?, version = ?, cpu = ?, memory = ?, info = ?, last_seen_at = ?, updated_at = ? WHERE id = ?",
             )
@@ -89,7 +80,6 @@ async fn sysinfo_inner(pool: &SqlitePool, body: &str) -> ApiResult<bool> {
             .bind(&id)
             .execute(pool)
             .await?;
-            let _ = d;
         }
         None => {
             sqlx::query(
@@ -320,6 +310,41 @@ pub async fn switch_grant(State(pool): State<SqlitePool>, body: String) -> ApiRe
     Ok(Json(json!({"accepted": true})))
 }
 
+/// Unauthenticated upload endpoint: cap total stored bytes (setting `record_quota_mb`,
+/// default 1024 MiB, `0` = unlimited) so anyone reaching the port cannot fill the disk.
+async fn record_quota_bytes(pool: &SqlitePool) -> i64 {
+    let mb: i64 = crate::model::setting(pool, "record_quota_mb")
+        .await
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .unwrap_or(1024);
+    if mb <= 0 {
+        i64::MAX
+    } else {
+        mb.saturating_mul(1024 * 1024)
+    }
+}
+
+async fn record_quota_check(pool: &SqlitePool, name: &str, new_size: i64) -> ApiResult<()> {
+    let quota = record_quota_bytes(pool).await;
+    if quota == i64::MAX {
+        return Ok(());
+    }
+    let cur: i64 = sqlx::query_scalar("SELECT size FROM records WHERE name = ?")
+        .bind(name)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or(0);
+    let total: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(size), 0) FROM records")
+        .fetch_one(pool)
+        .await?;
+    if total - cur + new_size > quota {
+        return Err(ApiError::bad("record storage quota exceeded"));
+    }
+    Ok(())
+}
+
 /// POST /api/record?type=new|part|tail|remove&file=...&offset=&length=  (raw body, no auth)
 pub async fn record_upload(
     State(pool): State<SqlitePool>,
@@ -337,6 +362,7 @@ pub async fn record_upload(
     let t = now();
     match typ.as_str() {
         "new" => {
+            record_quota_check(&pool, &file, 0).await?;
             let _ = tokio::fs::create_dir_all(dir).await;
             tokio::fs::write(&path, b"").await.map_err(|e| ApiError::internal(format!("write: {e}")))?;
             sqlx::query(
@@ -352,6 +378,7 @@ pub async fn record_upload(
         "part" => {
             use tokio::io::{AsyncSeekExt, AsyncWriteExt};
             let offset: u64 = q.get("offset").and_then(|s| s.parse().ok()).unwrap_or(0);
+            record_quota_check(&pool, &file, (offset + body.len() as u64) as i64).await?;
             let _ = tokio::fs::create_dir_all(dir).await;
             let mut f = tokio::fs::OpenOptions::new()
                 .create(true)
@@ -401,9 +428,4 @@ pub async fn record_upload(
         _ => return Err(ApiError::bad("unknown type")),
     }
     Ok(Json(json!({})))
-}
-
-#[allow(dead_code)]
-pub async fn _unused(_: StatusCode) {
-    let _ = (json_setting, User::payload, session_id_str);
 }

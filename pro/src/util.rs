@@ -156,13 +156,60 @@ pub fn empty_ok() -> ApiResult<StatusCode> {
     Ok(StatusCode::OK)
 }
 
-pub fn page_response(total: i64, data: Value) -> Value {
-    json!({ "total": total, "data": data })
-}
-
 /// Standard 32-byte secret key (base64) for API tokens etc.
 pub fn sanitize_filename(name: &str) -> String {
     name.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' || c == '(' || c == ')' { c } else { '_' })
         .collect()
+}
+
+/// Constant-time byte comparison (used for shared secrets).
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+// ---- in-process failure rate limiter (per key: window start + failure count) ----
+
+fn rate_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// True while fewer than `max` failures were recorded for `key` within `window_secs`.
+pub fn rate_allowed(key: &str, max: u32, window_secs: i64) -> bool {
+    let t = now();
+    let Ok(mut map) = rate_map().lock() else { return true };
+    if map.len() > 10_000 {
+        map.retain(|_, (start, _)| t - *start < window_secs);
+    }
+    match map.get(key) {
+        Some((start, count)) => t - *start >= window_secs || *count < max,
+        None => true,
+    }
+}
+
+pub fn rate_fail(key: &str, window_secs: i64) {
+    let t = now();
+    if let Ok(mut map) = rate_map().lock() {
+        let e = map.entry(key.to_string()).or_insert((t, 0));
+        if t - e.0 >= window_secs {
+            *e = (t, 1);
+        } else {
+            e.1 = e.1.saturating_add(1);
+        }
+    }
+}
+
+pub fn rate_clear(key: &str) {
+    if let Ok(mut map) = rate_map().lock() {
+        map.remove(key);
+    }
 }

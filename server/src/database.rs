@@ -35,6 +35,7 @@ pub struct Database {
     pool: Pool,
 }
 
+#[allow(dead_code)]
 #[derive(Default)]
 pub struct Peer {
     pub guid: Vec<u8>,

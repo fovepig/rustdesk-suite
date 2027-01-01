@@ -11,10 +11,12 @@ use serde_derive::{Deserialize, Serialize};
 use std::{collections::HashMap, collections::HashSet, net::IpAddr, net::SocketAddr, sync::Arc, time::Instant};
 
 type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
+#[allow(dead_code)]
 type UserStatusMap = HashMap<Vec<u8>, Arc<(Option<Vec<u8>>, bool)>>;
 type IpChangesMap = HashMap<String, (Instant, HashMap<String, i32>)>;
 lazy_static::lazy_static! {
     pub(crate) static ref IP_BLOCKER: Mutex<IpBlockMap> = Default::default();
+    #[allow(dead_code)]
     pub(crate) static ref USER_STATUS: RwLock<UserStatusMap> = Default::default();
     pub(crate) static ref IP_CHANGES: Mutex<IpChangesMap> = Default::default();
 }
@@ -136,14 +138,14 @@ impl PeerMap {
     }
 
     /// Find a peer id whose registered socket address uses `ip` (used by the pro access gate).
+    /// Scans under the map read lock without cloning entries; peers currently write-locked are skipped.
     pub(crate) async fn find_by_ip(&self, ip: IpAddr) -> Option<String> {
-        let peers: Vec<(String, LockPeer)> = {
-            let map = self.map.read().await;
-            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-        };
-        for (id, peer) in peers {
-            if peer.read().await.socket_addr.ip() == ip {
-                return Some(id);
+        let map = self.map.read().await;
+        for (id, peer) in map.iter() {
+            if let Ok(p) = peer.try_read() {
+                if p.socket_addr.ip() == ip {
+                    return Some(id.clone());
+                }
             }
         }
         None
@@ -190,6 +192,7 @@ impl PeerMap {
         self.map.read().await.get(id).cloned()
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) async fn is_in_memory(&self, id: &str) -> bool {
         self.map.read().await.contains_key(id)

@@ -80,6 +80,12 @@ geo 中继选择在 hbbs 侧生效。
 
 许可证：AGPL-3.0（同上游 client/server）。
 
+## 端口与 WAF
+
+完整的端口用途表与 WAF/反代接入建议见 **[docs/PORTS.md](docs/PORTS.md)**。
+一句话：**只有 21114（HTTP API + 控制台）适合过 WAF/HTTPS 反代**；21115–21119 是二进制/UDP/中继大流量，
+走防火墙 L4 直连（21116 的 UDP 必须映射）。
+
 ## 上游同步
 
 ```bash

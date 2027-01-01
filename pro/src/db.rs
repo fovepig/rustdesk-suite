@@ -260,13 +260,17 @@ pub async fn init(path: &str) -> anyhow::Result<SqlitePool> {
         .connect_with(opts)
         .await?;
     sqlx::raw_sql(SCHEMA).execute(&pool).await?;
-    // Lightweight migrations for databases created by earlier versions.
-    for stmt in [
-        "ALTER TABLE users ADD COLUMN admin_role_id INTEGER",
-        "ALTER TABLE users ADD COLUMN control_role_id INTEGER",
-        "ALTER TABLE devices ADD COLUMN strategy_id INTEGER",
-    ] {
-        let _ = sqlx::raw_sql(stmt).execute(&pool).await;
+    // Lightweight migrations for databases created by earlier versions (tracked via user_version).
+    let schema_version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await.unwrap_or(0);
+    if schema_version < 1 {
+        for stmt in [
+            "ALTER TABLE users ADD COLUMN admin_role_id INTEGER",
+            "ALTER TABLE users ADD COLUMN control_role_id INTEGER",
+            "ALTER TABLE devices ADD COLUMN strategy_id INTEGER",
+        ] {
+            let _ = sqlx::raw_sql(stmt).execute(&pool).await;
+        }
+        let _ = sqlx::raw_sql("PRAGMA user_version = 1").execute(&pool).await;
     }
     // Seed default admin account on first run: admin / test1234 (same as official Pro first login).
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")

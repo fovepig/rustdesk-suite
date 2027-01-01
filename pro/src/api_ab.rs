@@ -156,6 +156,24 @@ pub async fn ab_shared_profiles(
         .await?;
         (total, rows)
     };
+    // Batch-load owner names and the requester's grants once (no per-row queries).
+    let unames: std::collections::HashMap<i64, String> = sqlx::query("SELECT id, name FROM users")
+        .fetch_all(&pool)
+        .await?
+        .iter()
+        .map(|r| (r.get::<i64, _>("id"), r.get::<String, _>("name")))
+        .collect();
+    let grants: std::collections::HashMap<String, i64> = if user.is_admin {
+        Default::default()
+    } else {
+        sqlx::query("SELECT guid, rule FROM ab_grants WHERE user_id = ?")
+            .bind(user.id)
+            .fetch_all(&pool)
+            .await?
+            .iter()
+            .map(|r| (r.get::<String, _>("guid"), r.get::<i64, _>("rule")))
+            .collect()
+    };
     let mut data = Vec::new();
     for r in rows {
         let guid: String = r.get("guid");
@@ -165,16 +183,11 @@ pub async fn ab_shared_profiles(
         let note: String = r.get("note");
         let info_str: String = r.get("info");
         let info: Value = serde_json::from_str(&info_str).unwrap_or_else(|_| json!({}));
-        let owner = crate::model::user_name_by_id(&pool, Some(owner_id)).await.unwrap_or_default();
+        let owner = unames.get(&owner_id).cloned().unwrap_or_default();
         let eff_rule = if owner_id == user.id || user.is_admin {
             3.max(rule)
         } else {
-            sqlx::query_scalar::<_, i64>("SELECT rule FROM ab_grants WHERE guid = ? AND user_id = ?")
-                .bind(&guid)
-                .bind(user.id)
-                .fetch_optional(&pool)
-                .await?
-                .unwrap_or(rule)
+            *grants.get(&guid).unwrap_or(&rule)
         };
         data.push(json!({
             "guid": guid,

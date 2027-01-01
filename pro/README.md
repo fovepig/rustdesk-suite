@@ -32,7 +32,7 @@ pro/
 │   ├── totp.rs        RFC 6238 TOTP（HMAC-SHA1，30s，6 位）
 │   └── util.rs        JSON 提取、分页、ApiError
 ├── web/               内置 Web 控制台（纯 HTML/CSS/JS，include_str! 打进二进制；含公开 /invite 设密页）
-├── tests/smoke_test.py  端到端冒烟测试（客户端契约 + 控制台 API + 角色/网关/邀请/备用码/用户分组/会话/内置 SMTP sink，155+ 断言）
+├── tests/smoke_test.py  端到端冒烟测试（客户端契约 + 控制台 API + 角色/网关/邀请/备用码/用户分组/会话/内置 SMTP sink + 限速/配额，165+ 断言）
 └── Cargo.toml
 ```
 
@@ -44,11 +44,12 @@ pro/
 | 功能 | 官方 Pro | 本项目 | 说明 |
 | --- | --- | --- | --- |
 | 客户端账号登录（UserModel.login/currentUser/logout） | ✅ | ✅ | 不透明 Bearer 令牌、滑动 7 天过期、401 语义与客户端一致 |
+| 登录防爆破 / 限速（ENABLE_IP_BLOCKER 等） | ✅ | ✅ | `/api/login` 按 (IP,用户名) 10 次/10 分钟、按 IP 50 次/10 分钟锁定（429）；2FA/邮箱验证码 每个 pending secret 5 次/10 分钟 |
 | 登录错误/禁用/未验证状态 | ✅ | ✅ | 400/401 + `{"error": ...}` |
 | 2FA（TOTP）登录二步 | ✅ | ✅ | `email_check`/`tfa_check` 流程 + `secret` 二步校验 |
 | 2FA 强制新用户（NEW_USER_ENFORCE_TFA） | ✅ | ✅ | 新用户自动生成 TOTP 并强制校验；OIDC 用户豁免 |
 | 2FA 备用码（一次性恢复码） | ✅ | ✅ | 控制台生成 8 个备用码（哈希存储，登录二步可用，单次消费） |
-| OIDC 单点登录（授权码+轮询） | ✅ | ✅ | `common-oidc` login-options、discovery、JWKS 验签、自动建号 |
+| OIDC 单点登录（授权码+轮询） | ✅ | ✅ | `common-oidc` login-options、discovery、**JWKS 验签 fail-closed**（缺 jwks_uri/验签失败一律拒绝，不信任未验签 claims）、自动建号 |
 | LDAP 登录 | ✅ | ✅ | ldap:// 搜索+bind，登录时回退并自动建本地用户 |
 | SMTP 配置 + 测试发信 | ✅ | ✅ | 设置页 SMTP（starttls/tls/none）+ 测试邮件 |
 | 用户邀请（一次性设密链接 + 邮件） | ✅ | ✅ | 控制台「邀请」生成 7 天一次性链接；配 SMTP 可发信；公开 /invite 页面设密 |
@@ -70,6 +71,7 @@ pro/
 | 审计：连接/文件/告警 上报（无鉴权+nonce 去重） | ✅ | ✅ | 空响应 200、5 分钟去重、active 查询、备注更新 |
 | 审计：控制台操作审计（ConsoleAudit） | ✅ | ✅ 基础 | 管理操作写 kind=console 审计（用户/角色/设置/策略等关键变更）+ 登录事件 |
 | 审计：保留天数清理（AUDIT_RETENTION_DAYS） | ✅ | ✅ | `audit_retention_days` 设置 + 后台任务每 10 分钟清理 |
+| 录像存储配额 | ✅ | ✅ | `record_quota_mb`（默认 1024，0=不限）；超限返回 error 让客户端停止上传（未鉴权接口的兜底） |
 | 会话固定过期（SESSION_EXPIRE_SINCE_LOGIN） | ✅ | ✅ | `session_expire_hours`（0=滑动 7 天） |
 | 远程断开活动会话（heartbeat disconnect 指令） | ✅ | ✅ | 控制台"断开连接"→ 下次心跳下发 |
 | 会话录像上传 `/api/record` | ✅ | ✅ | new/part/tail/remove；控制台列表/下载/删除 |
@@ -83,6 +85,7 @@ pro/
 | 访问控制开关（hbbs 联动） | ✅ | ✅ | DEPLOYMENT_REQUIRED / DISABLE_NEW_DEVICE / ACCESS_REQUIRE_LOGIN / ONLY_ADMIN_ACCESS_UNASSIGNED / ID_CHANGE_SUPPORT（见下节） |
 | 团队/组织信息（team） | ✅ | ✅ 基础 | 团队名/联系方式/备注（设置页 + `/admin/api/team-info`，概览显示）；无多租户拆分 |
 | 站点公告 | ✅ | ✅ | `notice` 设置，控制台概览顶部横幅 |
+| 非管理员可查看其他分组（ALLOW_NON_ADMIN_SEE_OTHER_GROUP） | ✅ | ✅ | `allow_non_admin_see_other_group` 开关 |
 | 审计日志仅管理员可见（ONLY_ADMIN_ACCESS_LOGS） | ✅ | ✅ | 开启后非管理员/非审计角色调审计列表接口 403 |
 | 禁用「可访问设备」查询（DISABLE_READ_ACCESSIBLE） | ✅ | ✅ | 三个 accessible 接口返回 `Retrieving accessible devices is disabled.`（客户端自动清空列表） |
 | 数据库备份 | ✅（文件级） | ✅ | 设置页「下载 pro.db 备份」：VACUUM INTO 一致性快照 |
@@ -92,6 +95,13 @@ pro/
 > 真实客户端联调（2027-01-01 于 VM103）：官方 RustDesk **1.5.5 Linux 客户端** 配置
 > `custom-rendezvous-server/api-server` 指向本栈后：RegisterPk（经 hbbs 联动网关）→ `/api/sysinfo`
 > → `/api/heartbeat` 全链路通过，控制台设备页出现真实设备（在线、主机名、OS、版本）。
+>
+> 安全加固（v0.7）：登录/验证码失败限速、OIDC fail-closed、录像配额、CORS 默认关闭
+> （`PRO_CORS_ORIGINS` 显式开启）、内部密钥常量时间比较+未配置启动告警、cli 部署 ID 冲突检查。
+> 性能（v0.7）：设置/角色 scope 短 TTL 缓存、设备/用户/地址簿列表批量化去 N+1、geoip 查找移出
+> async 线程、hbbs 打洞主控识别免全表克隆、hbbs 每分钟限流、SQLite `user_version` 迁移标记。
+>
+> 端口与 WAF 接入说明见 [docs/PORTS.md](../docs/PORTS.md)。
 >
 > 客户端契约完整度：`tests/smoke_test.py` 覆盖登录(+2FA)、currentUser、全部地址簿端点、
 > sysinfo、heartbeat(+策略/断开)、audit 全套、可访问面板、deploy/cli、record、settings、
@@ -112,6 +122,7 @@ pro/
 | `only_admin_access_unassigned` | 目标设备未分配用户时，仅主控账号是主管理员才允许连接 |
 | 控制角色 | 主控账号绑定控制角色且 `all_groups=false` 时，仅允许连接自己设备、角色白名单设备组、或用户分组授权的设备组内的设备 |
 | `relay_rules`（CIDR）/ `geo_rules`（GeoIP） | PunchHole/RelayResponse 时按客户端 IP 覆盖中继：先 CIDR 规则，未命中再查 GeoIP 库得到国家 ISO 码映射 `geo_rules`（可配 `default`），未命中回退 hbbs 默认 |
+| `MAX_TCP_PER_MIN` / `MAX_UDP_PER_MIN` | hbbs 按来源 IP 每分钟限流（env 设置，0/未设 = 不限），超限丢弃连接/报文 |
 
 审计侧：`only_admin_access_logs` 开启后非管理员账号请求 `/api/audit/*` 列表返回 403。
 

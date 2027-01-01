@@ -3,7 +3,7 @@ use crate::auth::{console_scopes, hash_password, require_scope};
 use crate::model::{device_by_id, set_setting, setting, user_by_id, User};
 use crate::util::{new_guid, now, page_bounds, parse_body, rand_token, sha256_hex, si, sv, ApiError, ApiResult};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
@@ -55,13 +55,8 @@ pub async fn overview(State(pool): State<SqlitePool>, headers: HeaderMap) -> Api
 // Devices
 // ---------------------------------------------------------------------------
 
-async fn device_json(pool: &SqlitePool, r: &sqlx::sqlite::SqliteRow) -> Value {
-    let d = match crate::model::Device::from_row(r) {
-        Ok(d) => d,
-        Err(_) => return Value::Null,
-    };
-    let user_name = crate::model::user_name_by_id(pool, d.user_id).await.unwrap_or_default();
-    let gname = crate::model::group_name(pool, d.device_group_id).await.unwrap_or_default();
+/// Pure formatter (names resolved by caller) — used by the batched list endpoint.
+fn device_json_fields(d: &crate::model::Device, user_name: &str, gname: &str) -> Value {
     let conns: Value = serde_json::from_str(&d.online_conns).unwrap_or_else(|_| json!([]));
     json!({
         "id": d.id,
@@ -87,6 +82,16 @@ async fn device_json(pool: &SqlitePool, r: &sqlx::sqlite::SqliteRow) -> Value {
         "created_at": d.created_at,
         "updated_at": d.updated_at,
     })
+}
+
+async fn device_json(pool: &SqlitePool, r: &sqlx::sqlite::SqliteRow) -> Value {
+    let d = match crate::model::Device::from_row(r) {
+        Ok(d) => d,
+        Err(_) => return Value::Null,
+    };
+    let user_name = crate::model::user_name_by_id(pool, d.user_id).await.unwrap_or_default();
+    let gname = crate::model::group_name(pool, d.device_group_id).await.unwrap_or_default();
+    device_json_fields(&d, &user_name, &gname)
 }
 
 pub async fn devices(
@@ -129,9 +134,28 @@ pub async fn devices(
         .await?;
         (total, rows)
     };
+    // Batch-load user/group names once instead of 2 queries per device row.
+    let unames: std::collections::HashMap<i64, String> = sqlx::query("SELECT id, name FROM users")
+        .fetch_all(&pool)
+        .await?
+        .iter()
+        .map(|r| (r.get::<i64, _>("id"), r.get::<String, _>("name")))
+        .collect();
+    let gnames: std::collections::HashMap<i64, String> = sqlx::query("SELECT id, name FROM device_groups")
+        .fetch_all(&pool)
+        .await?
+        .iter()
+        .map(|r| (r.get::<i64, _>("id"), r.get::<String, _>("name")))
+        .collect();
     let mut data = Vec::new();
     for r in rows {
-        data.push(device_json(&pool, &r).await);
+        let d = match crate::model::Device::from_row(&r) {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        let un = d.user_id.and_then(|u| unames.get(&u)).cloned().unwrap_or_default();
+        let gn = d.device_group_id.and_then(|g| gnames.get(&g)).cloned().unwrap_or_default();
+        data.push(device_json_fields(&d, &un, &gn));
     }
     Ok(Json(json!({"total": total, "data": data})))
 }
@@ -156,7 +180,7 @@ pub async fn device_update(
     Path(id): Path<String>,
     body: String,
 ) -> ApiResult<Json<Value>> {
-    require_scope(&pool, &headers, "devices").await?;
+    let admin_user = require_scope(&pool, &headers, "devices").await?;
     let v = parse_body(&body);
     let _ = device_by_id(&pool, &id).await?.ok_or_else(|| ApiError::not_found("device not found"))?;
     if let Some(note) = v.get("note").and_then(|x| x.as_str()) {
@@ -183,6 +207,7 @@ pub async fn device_update(
                 .await?;
         }
     }
+    audit_admin(&pool, &admin_user, "device.update", json!({"id": id})).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -191,8 +216,9 @@ pub async fn device_delete(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_scope(&pool, &headers, "devices").await?;
+    let admin_user = require_scope(&pool, &headers, "devices").await?;
     sqlx::query("DELETE FROM devices WHERE id = ?").bind(&id).execute(&pool).await?;
+    audit_admin(&pool, &admin_user, "device.delete", json!({"id": id})).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -241,17 +267,11 @@ pub async fn device_action(
 // Users
 // ---------------------------------------------------------------------------
 
-async fn admin_user_json(pool: &SqlitePool, u: &User) -> Value {
+fn admin_user_json(u: &User, device_count: i64) -> Value {
     let mut v = u.payload();
     v["tfa_enabled"] = json!(u.tfa_enabled);
     v["strategy_id"] = json!(u.strategy_id);
-    v["device_count"] = json!(
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM devices WHERE user_id = ?")
-            .bind(u.id)
-            .fetch_one(pool)
-            .await
-            .unwrap_or(0)
-    );
+    v["device_count"] = json!(device_count);
     v
 }
 
@@ -268,10 +288,19 @@ pub async fn users(
         .bind(offset)
         .fetch_all(&pool)
         .await?;
+    // One grouped count query instead of one COUNT(*) per user row.
+    let counts: std::collections::HashMap<i64, i64> = sqlx::query(
+        "SELECT user_id, COUNT(*) AS c FROM devices WHERE user_id IS NOT NULL GROUP BY user_id",
+    )
+    .fetch_all(&pool)
+    .await?
+    .iter()
+    .map(|r| (r.get::<i64, _>("user_id"), r.get::<i64, _>("c")))
+    .collect();
     let mut data = Vec::new();
     for r in rows {
         if let Ok(u) = User::from_row(&r) {
-            data.push(admin_user_json(&pool, &u).await);
+            data.push(admin_user_json(&u, *counts.get(&u.id).unwrap_or(&0)));
         }
     }
     Ok(Json(json!({"total": total, "data": data})))
@@ -353,7 +382,7 @@ pub async fn user_update(
     Path(id): Path<i64>,
     body: String,
 ) -> ApiResult<Json<Value>> {
-    require_scope(&pool, &headers, "users").await?;
+    let admin_user = require_scope(&pool, &headers, "users").await?;
     let v = parse_body(&body);
     let _ = user_by_id(&pool, id).await?.ok_or_else(|| ApiError::not_found("user not found"))?;
     for (key, col) in [
@@ -408,6 +437,7 @@ pub async fn user_update(
                 .await?;
         }
     }
+    audit_admin(&pool, &admin_user, "user.update", json!({"id": id})).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -565,7 +595,7 @@ pub async fn group_update(
     Path(id): Path<i64>,
     body: String,
 ) -> ApiResult<Json<Value>> {
-    require_scope(&pool, &headers, "groups").await?;
+    let admin_user = require_scope(&pool, &headers, "groups").await?;
     let v = parse_body(&body);
     if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
         sqlx::query("UPDATE device_groups SET name = ? WHERE id = ?")
@@ -589,6 +619,7 @@ pub async fn group_update(
             .execute(&pool)
             .await?;
     }
+    audit_admin(&pool, &admin_user, "group.update", json!({"id": id})).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -783,7 +814,7 @@ pub async fn ab_profile_update(
     Path(guid): Path<String>,
     body: String,
 ) -> ApiResult<Json<Value>> {
-    require_scope(&pool, &headers, "addressbooks").await?;
+    let admin_user = require_scope(&pool, &headers, "addressbooks").await?;
     let v = parse_body(&body);
     if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
         sqlx::query("UPDATE ab_profiles SET name = ? WHERE guid = ?").bind(name).bind(&guid).execute(&pool).await?;
@@ -808,6 +839,7 @@ pub async fn ab_profile_update(
             .execute(&pool)
             .await?;
     }
+    audit_admin(&pool, &admin_user, "ab_profile.update", json!({"guid": guid})).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -992,6 +1024,8 @@ pub async fn settings_get(State(pool): State<SqlitePool>, headers: HeaderMap) ->
         "disable_read_accessible": crate::model::setting_bool(&pool, "disable_read_accessible", false).await,
         "hbbs_public_key": setting(&pool, "hbbs_public_key").await.unwrap_or_default(),
         "notice": setting(&pool, "notice").await.unwrap_or_default(),
+        "record_quota_mb": setting(&pool, "record_quota_mb").await.unwrap_or_default(),
+        "allow_non_admin_see_other_group": crate::model::setting_bool(&pool, "allow_non_admin_see_other_group", false).await,
         "team_name": setting(&pool, "team_name").await.unwrap_or_default(),
         "team_contact": setting(&pool, "team_contact").await.unwrap_or_default(),
         "team_note": setting(&pool, "team_note").await.unwrap_or_default(),
@@ -1014,7 +1048,7 @@ pub async fn settings_put(
     for key in [
         "site_name", "api_base_url", "max_peer_one_ab", "session_expire_hours", "audit_retention_days",
         "internal_secret", "hbbs_public_key", "notice", "team_name", "team_contact", "team_note",
-        "geoip_proxy", "geoip_url",
+        "geoip_proxy", "geoip_url", "record_quota_mb",
     ] {
         if let Some(val) = v.get(key) {
             let s = match val {
@@ -1029,6 +1063,7 @@ pub async fn settings_put(
         "deployment_required", "disable_new_device", "access_require_login",
         "only_admin_access_unassigned", "id_change_support", "new_user_enforce_tfa",
         "email_tfa_enabled", "only_admin_access_logs", "disable_read_accessible",
+        "allow_non_admin_see_other_group",
     ] {
         if let Some(val) = v.get(key) {
             let on = match val {
@@ -1464,12 +1499,11 @@ pub async fn custom_client_update(
 ) -> ApiResult<Json<Value>> {
     let admin_user = require_scope(&pool, &headers, "clientgen").await?;
     let v = parse_body(&body);
-    let row = sqlx::query("SELECT id FROM custom_clients WHERE id = ?")
+    sqlx::query("SELECT id FROM custom_clients WHERE id = ?")
         .bind(id)
         .fetch_optional(&pool)
         .await?
         .ok_or_else(|| ApiError::not_found("custom client not found"))?;
-    let _ = row;
     for (key, col) in [("name", "name"), ("server", "server"), ("api_server", "api_server"), ("key", "key")] {
         if let Some(val) = v.get(key).and_then(|x| x.as_str()) {
             sqlx::query(&format!("UPDATE custom_clients SET {col} = ? WHERE id = ?"))
@@ -1558,8 +1592,6 @@ pub async fn backup(State(pool): State<SqlitePool>, headers: HeaderMap) -> ApiRe
     Ok(resp)
 }
 
-#[allow(dead_code)]
-pub fn _unused(_: StatusCode) {}
 
 
 
@@ -1685,6 +1717,7 @@ pub async fn role_update(
     if let Some(note) = v.get("note").and_then(|x| x.as_str()) {
         sqlx::query("UPDATE roles SET note = ? WHERE id = ?").bind(note).bind(id).execute(&pool).await?;
     }
+    crate::auth::invalidate_role_scopes(id);
     audit_admin(&pool, &admin_user, "role.update", json!({"id": id})).await;
     Ok(Json(json!({"ok": true})))
 }
@@ -1698,6 +1731,7 @@ pub async fn role_delete(
     sqlx::query("UPDATE users SET admin_role_id = NULL WHERE admin_role_id = ?").bind(id).execute(&pool).await?;
     sqlx::query("UPDATE users SET control_role_id = NULL WHERE control_role_id = ?").bind(id).execute(&pool).await?;
     sqlx::query("DELETE FROM roles WHERE id = ?").bind(id).execute(&pool).await?;
+    crate::auth::invalidate_role_scopes(id);
     audit_admin(&pool, &admin_user, "role.delete", json!({"id": id})).await;
     Ok(Json(json!({"ok": true})))
 }
@@ -1730,7 +1764,7 @@ pub async fn invite_create(
     let url = format!("{base}/invite?token={token}");
     let mut emailed = false;
     let mut email_error = String::new();
-    let send_mail = v.get("send_email").map(|x| crate::util::sb(&v, "send_email")).unwrap_or(false);
+    let send_mail = crate::util::sb(&v, "send_email");
     if send_mail {
         if user.email.is_empty() {
             email_error = "user has no email".into();

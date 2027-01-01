@@ -1,14 +1,14 @@
 use crate::auth::{auth_user, create_token, verify_password};
-use crate::db;
 use crate::model::{setting, user_by_name, user_by_id, User};
-use crate::util::{now, parse_body, rand_token, sb, si, sv, ApiError, ApiResult};
-use axum::extract::{Query, State};
+use crate::util::{now, parse_body, rand_token, sv, ApiError, ApiResult};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 
 pub async fn bind_device(pool: &SqlitePool, user_id: i64, device_id: &str, uuid: &str) {
     if device_id.is_empty() || device_id.len() > 253 {
@@ -58,7 +58,11 @@ pub async fn login_options(State(pool): State<SqlitePool>) -> ApiResult<Json<Val
 }
 
 /// POST /api/login
-pub async fn login(State(pool): State<SqlitePool>, body: String) -> ApiResult<Response> {
+pub async fn login(
+    State(pool): State<SqlitePool>,
+    ConnectInfo(caddr): ConnectInfo<SocketAddr>,
+    body: String,
+) -> ApiResult<Response> {
     let v = parse_body(&body);
     let typ = sv(&v, "type");
     if typ == "email_code" || typ == "tfa_code" {
@@ -69,9 +73,19 @@ pub async fn login(State(pool): State<SqlitePool>, body: String) -> ApiResult<Re
     if username.is_empty() {
         return Err(ApiError::bad("User not exist"));
     }
+    // Brute-force protection: per (ip, username) and per ip failure windows.
+    let ip = caddr.ip().to_string();
+    let user_key = format!("login:{ip}:{}", username.to_lowercase());
+    let ip_key = format!("login-ip:{ip}");
+    let too_many = "Too many failed attempts, please try again later";
+    if !crate::util::rate_allowed(&user_key, 10, 600) || !crate::util::rate_allowed(&ip_key, 50, 600) {
+        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, too_many));
+    }
     let mut user = match user_by_name(&pool, &username).await? {
         Some(u) => {
             if !verify_password(&password, &u.password_hash).await {
+                crate::util::rate_fail(&user_key, 600);
+                crate::util::rate_fail(&ip_key, 600);
                 return Err(ApiError::bad("Wrong password"));
             }
             u
@@ -80,14 +94,21 @@ pub async fn login(State(pool): State<SqlitePool>, body: String) -> ApiResult<Re
             // Fallback to LDAP if configured.
             match crate::ldap::authenticate(&pool, &username, &password).await {
                 Ok(Some(u)) => u,
-                Ok(None) => return Err(ApiError::bad("User not exist")),
+                Ok(None) => {
+                    crate::util::rate_fail(&user_key, 600);
+                    crate::util::rate_fail(&ip_key, 600);
+                    return Err(ApiError::bad("User not exist"));
+                }
                 Err(e) => {
                     log::warn!("ldap auth error: {e:#}");
+                    crate::util::rate_fail(&user_key, 600);
+                    crate::util::rate_fail(&ip_key, 600);
                     return Err(ApiError::bad("User not exist"));
                 }
             }
         }
     };
+    crate::util::rate_clear(&user_key);
     if user.status == 0 {
         return Err(ApiError::bad("Account is disabled"));
     }
@@ -170,6 +191,11 @@ async fn login_second_step(pool: &SqlitePool, v: Value) -> ApiResult<Response> {
         let c = sv(&v, "tfaCode");
         if c.is_empty() { sv(&v, "verificationCode") } else { c }
     };
+    // Verification-code brute-force protection: at most 5 wrong codes per pending secret.
+    let code_key = format!("code:{secret}");
+    if !crate::util::rate_allowed(&code_key, 5, 600) {
+        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "Too many failed attempts, please try again later"));
+    }
     // E-mail verification code flow (password verified on step 1, code mailed to the user).
     if let Some((user_id, expected, created_at)) = sqlx::query_as::<_, (i64, String, i64)>(
         "SELECT user_id, code, created_at FROM email_codes WHERE secret = ?",
@@ -185,8 +211,10 @@ async fn login_second_step(pool: &SqlitePool, v: Value) -> ApiResult<Response> {
             .await?
             .ok_or_else(|| ApiError::bad("User not exist"))?;
         if code.trim() != expected {
+            crate::util::rate_fail(&code_key, 600);
             return Err(ApiError::bad("Wrong code"));
         }
+        crate::util::rate_clear(&code_key);
         sqlx::query("DELETE FROM email_codes WHERE secret = ?").bind(&secret).execute(pool).await?;
         if user.status == 0 {
             return Err(ApiError::bad("Account is disabled"));
@@ -216,8 +244,10 @@ async fn login_second_step(pool: &SqlitePool, v: Value) -> ApiResult<Response> {
     };
     let code_ok = crate::totp::verify(&sec, &code) || crate::auth::verify_backup_code(pool, user.id, &code).await;
     if !code_ok {
+        crate::util::rate_fail(&code_key, 600);
         return Err(ApiError::bad("Wrong code"));
     }
+    crate::util::rate_clear(&code_key);
     sqlx::query("DELETE FROM tfa_pending WHERE secret = ?")
         .bind(&secret)
         .execute(pool)

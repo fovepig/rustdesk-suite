@@ -100,6 +100,12 @@ async fn cli_inner(pool: &SqlitePool, body: &str) -> ApiResult<StatusCode> {
     }
     let uuid = sv(&v, "uuid");
     let t = now();
+    // Mirror /api/devices/deploy: once deployed, a different uuid must not take this id.
+    if let Some(d) = device_by_id(pool, &id).await? {
+        if d.deployed && !d.uuid.is_empty() && !uuid.is_empty() && d.uuid != uuid {
+            return Err(ApiError::bad("ID_TAKEN: id is already used by another device"));
+        }
+    }
     // Ensure the device row exists; --assign also counts as deployment.
     if device_by_id(pool, &id).await?.is_none() {
         sqlx::query("INSERT INTO devices (id, uuid, deployed, created_at, updated_at) VALUES (?, ?, 1, ?, ?)")

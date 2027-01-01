@@ -60,11 +60,6 @@ pub async fn create_token(
     Ok(token)
 }
 
-pub enum Principal {
-    User(User),
-    ApiToken(String),
-}
-
 /// Resolve `Authorization: Bearer <token>` to a logged-in user (or fail 401).
 pub async fn auth_user(pool: &SqlitePool, headers: &HeaderMap) -> ApiResult<User> {
     let tok = bearer(headers).ok_or_else(|| ApiError::unauthorized("Login required"))?;
@@ -120,19 +115,42 @@ pub async fn auth_user(pool: &SqlitePool, headers: &HeaderMap) -> ApiResult<User
     Ok(user)
 }
 
+type RoleCache = std::sync::Mutex<std::collections::HashMap<i64, (std::time::Instant, Vec<String>)>>;
+
+fn role_cache() -> &'static RoleCache {
+    static C: std::sync::OnceLock<RoleCache> = std::sync::OnceLock::new();
+    C.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+const ROLE_SCOPES_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Drop cached scopes after a role is edited/deleted (called from the role admin handlers).
+pub fn invalidate_role_scopes(role_id: i64) {
+    if let Ok(mut c) = role_cache().lock() {
+        c.remove(&role_id);
+    }
+}
+
 /// Scopes granted to a console operator. `["*"]` for primary admins.
 pub async fn console_scopes(pool: &SqlitePool, user: &User) -> Vec<String> {
     if user.is_admin {
         return vec!["*".to_string()];
     }
     let Some(rid) = user.admin_role_id else { return Vec::new() };
+    if let Ok(c) = role_cache().lock() {
+        if let Some((ts, scopes)) = c.get(&rid) {
+            if ts.elapsed() < ROLE_SCOPES_TTL {
+                return scopes.clone();
+            }
+        }
+    }
     let row = sqlx::query_as::<_, (String,)>("SELECT permissions FROM roles WHERE id = ? AND kind = 'admin'")
         .bind(rid)
         .fetch_optional(pool)
         .await
         .ok()
         .flatten();
-    match row {
+    let scopes: Vec<String> = match row {
         Some((p,)) => {
             let v: serde_json::Value = serde_json::from_str(&p).unwrap_or_default();
             v.get("scopes")
@@ -141,7 +159,11 @@ pub async fn console_scopes(pool: &SqlitePool, user: &User) -> Vec<String> {
                 .unwrap_or_default()
         }
         None => Vec::new(),
+    };
+    if let Ok(mut c) = role_cache().lock() {
+        c.insert(rid, (std::time::Instant::now(), scopes.clone()));
     }
+    scopes
 }
 
 pub async fn has_scope(pool: &SqlitePool, user: &User, scope: &str) -> bool {
@@ -166,14 +188,6 @@ pub async fn require_scope(pool: &SqlitePool, headers: &HeaderMap, scope: &str) 
         return Ok(u);
     }
     Err(ApiError::forbidden(format!("Permission denied: missing scope '{scope}'")))
-}
-
-pub async fn require_admin(pool: &SqlitePool, headers: &HeaderMap) -> ApiResult<User> {
-    let u = auth_user(pool, headers).await?;
-    if !u.is_admin {
-        return Err(ApiError::forbidden("Admin required!"));
-    }
-    Ok(u)
 }
 
 /// Verify a TOTP backup code for the user (one-time use). Returns true on success.

@@ -94,6 +94,39 @@ fn relay_request_for_peer(request: RequestRelay, addr: SocketAddr) -> RequestRel
     }
 }
 
+// Per-IP rate limits (env MAX_TCP_PER_MIN / MAX_UDP_PER_MIN; unlimited when unset or 0).
+// Counts are kept per wall-clock minute per source IP, mirroring the Pro server knobs.
+static TCP_RATE: Lazy<std::sync::Mutex<HashMap<IpAddr, (u64, u32)>>> =
+    Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+static UDP_RATE: Lazy<std::sync::Mutex<HashMap<IpAddr, (u64, u32)>>> =
+    Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+static TCP_LIMIT: Lazy<u64> = Lazy::new(|| get_arg("MAX_TCP_PER_MIN").parse().unwrap_or(0));
+static UDP_LIMIT: Lazy<u64> = Lazy::new(|| get_arg("MAX_UDP_PER_MIN").parse().unwrap_or(0));
+
+fn rate_allow(map: &Lazy<std::sync::Mutex<HashMap<IpAddr, (u64, u32)>>>, ip: IpAddr, limit: u64) -> bool {
+    if limit == 0 {
+        return true;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut m = match map.lock() {
+        Ok(m) => m,
+        Err(_) => return true,
+    };
+    if m.len() > 100_000 {
+        m.retain(|_, (start, _)| now.saturating_sub(*start) < 60);
+    }
+    let e = m.entry(ip).or_insert((now, 0));
+    if now.saturating_sub(e.0) >= 60 {
+        *e = (now, 1);
+    } else {
+        e.1 = e.1.saturating_add(1);
+    }
+    (e.1 as u64) <= limit
+}
+
 // The most an IPv4 datagram carries; the UDP socket serves IPv4 peers too.
 const MAX_UDP_PAYLOAD: u64 = 65_507;
 // An online query for about 5000 ids is the largest message a client sends here.
@@ -368,7 +401,9 @@ impl RendezvousServer {
                     match res {
                         Ok((stream, addr))  => {
                             stream.set_nodelay(true).ok();
-                            self.handle_listener2(stream, addr).await;
+                            if rate_allow(&TCP_RATE, try_into_v4(addr).ip(), *TCP_LIMIT) {
+                                self.handle_listener2(stream, addr).await;
+                            }
                         }
                         Err(err) => {
                            log::error!("listener2.accept failed: {}", err);
@@ -392,7 +427,9 @@ impl RendezvousServer {
                     match res {
                         Ok((stream, addr))  => {
                             stream.set_nodelay(true).ok();
-                            self.handle_listener(stream, addr, key, true).await;
+                            if rate_allow(&TCP_RATE, try_into_v4(addr).ip(), *TCP_LIMIT) {
+                                self.handle_listener(stream, addr, key, true).await;
+                            }
                         }
                         Err(err) => {
                            log::error!("listener3.accept failed: {}", err);
@@ -404,7 +441,9 @@ impl RendezvousServer {
                     match res {
                         Ok((stream, addr)) => {
                             stream.set_nodelay(true).ok();
-                            self.handle_listener(stream, addr, key, false).await;
+                            if rate_allow(&TCP_RATE, try_into_v4(addr).ip(), *TCP_LIMIT) {
+                                self.handle_listener(stream, addr, key, false).await;
+                            }
                         }
                        Err(err) => {
                            log::error!("listener.accept failed: {}", err);
@@ -422,8 +461,11 @@ impl RendezvousServer {
         bytes: &BytesMut,
         addr: SocketAddr,
         socket: &mut FramedSocket,
-        key: &str,
+        _key: &str,
     ) -> ResultType<()> {
+        if !rate_allow(&UDP_RATE, try_into_v4(addr).ip(), *UDP_LIMIT) {
+            return Ok(());
+        }
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
@@ -537,14 +579,14 @@ impl RendezvousServer {
                     });
                     socket.send(&msg_out, addr).await?
                 }
-                Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
+                Some(rendezvous_message::Union::PunchHoleRequest(_ph)) => {
                     // UDP PunchHoleRequest is intentionally unsupported.
                     // The supported client path sends PunchHoleRequest over TCP/WS.
                 }
-                Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
+                Some(rendezvous_message::Union::PunchHoleSent(_phs)) => {
                     // UDP PunchHoleSent is intentionally unsupported to avoid UDP reflection/amplification
                 }
-                Some(rendezvous_message::Union::LocalAddr(la)) => {
+                Some(rendezvous_message::Union::LocalAddr(_la)) => {
                     // UDP LocalAddr is intentionally unsupported to avoid UDP reflection/amplification
                 }
                 Some(rendezvous_message::Union::ConfigureUpdate(mut cu)) => {
@@ -1002,6 +1044,7 @@ impl RendezvousServer {
         Ok(())
     }
 
+    #[allow(dead_code)]
     #[inline]
     async fn handle_udp_punch_hole_request(
         &mut self,
@@ -1185,7 +1228,7 @@ impl RendezvousServer {
                 let arg = fds.next();
                 if let Some("-") = arg { lock.clear(); }
                 else {
-                    let mut start = arg.and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+                    let start = arg.and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
                     let mut page_size = fds.next().and_then(|x| x.parse::<usize>().ok()).unwrap_or(10);
                     if page_size == 0 { page_size = 10; }
                     for (_, e) in lock.iter().enumerate().skip(start).take(page_size) {

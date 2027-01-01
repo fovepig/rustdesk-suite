@@ -240,7 +240,6 @@ async function viewDevices() {
 }
 
 function editDevice(id) {
-  const d = null;
   api(`/admin/api/devices/${encodeURIComponent(id)}`).then((dev) => {
     openModal(`编辑设备 ${id}`, `
       <div class="form-row"><label>备注</label><input type="text" id="de-note" value="${esc(dev.note)}"></div>
@@ -913,8 +912,9 @@ async function viewSettings() {
       </div>
       <div class="form-row2">
         <div class="form-row"><label>审计日志保留天数（0 = 永久）</label><input type="number" id="st-audret" value="${esc(st.audit_retention_days || 0)}"></div>
-        <div class="form-row"><label>内部网关密钥（hbbs 联动，PRO_API_SECRET）</label><input type="text" id="st-secret" value="${esc(st.internal_secret || '')}" placeholder="留空则不校验"></div>
+        <div class="form-row"><label>录像总配额 MB（0 = 不限；默认 1024）</label><input type="number" id="st-quota" value="${esc(st.record_quota_mb || '')}" placeholder="1024"></div>
       </div>
+      <div class="form-row"><label>内部网关密钥（hbbs 联动，PRO_API_SECRET）</label><input type="text" id="st-secret" value="${esc(st.internal_secret || '')}" placeholder="留空则不校验（启动时会警告）"></div>
       <button class="btn primary" id="st-save">保存基础设置</button>
     </div>
 
@@ -937,6 +937,7 @@ async function viewSettings() {
       ${chk('ac-emailtfa', '邮箱验证码二次验证（EMAIL_TFA_ENABLED：未启用 TOTP 的用户登录时向邮箱发送验证码）', st.email_tfa_enabled)}
       ${chk('ac-admlogs', '审计日志仅管理员可查（ONLY_ADMIN_ACCESS_LOGS）', st.only_admin_access_logs)}
       ${chk('ac-noread', '禁用「可访问设备」查询（DISABLE_READ_ACCESSIBLE：客户端显示 Retrieving accessible devices is disabled. 并清空列表）', st.disable_read_accessible)}
+      ${chk('ac-seeother', '允许非管理员在可访问面板查看全部设备/分组（ALLOW_NON_ADMIN_SEE_OTHER_GROUP）', st.allow_non_admin_see_other_group)}
       <button class="btn primary" id="ac-save">保存访问控制</button>
     </div>
 
@@ -1031,6 +1032,7 @@ async function viewSettings() {
         max_peer_one_ab: Number($('#st-max').value) || 0,
         session_expire_hours: Number($('#st-sess').value) || 0,
         audit_retention_days: Number($('#st-audret').value) || 0,
+        record_quota_mb: $('#st-quota').value.trim(),
         internal_secret: $('#st-secret').value.trim(),
       });
       toast('已保存');
@@ -1044,6 +1046,7 @@ async function viewSettings() {
         id_change_support: $('#ac-idchange').checked, new_user_enforce_tfa: $('#ac-enftfa').checked,
         email_tfa_enabled: $('#ac-emailtfa').checked, only_admin_access_logs: $('#ac-admlogs').checked,
         disable_read_accessible: $('#ac-noread').checked,
+        allow_non_admin_see_other_group: $('#ac-seeother').checked,
       });
       toast('已保存访问控制');
     } catch (e) { toast(e.message, true); }

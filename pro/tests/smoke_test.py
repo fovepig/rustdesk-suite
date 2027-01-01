@@ -661,6 +661,51 @@ def main():
         if proxy:
             _, _ = req("PUT", "/admin/api/settings", {"geoip_proxy": ""}, token=TOKEN)
 
+    print("== v0.7: login/2FA rate limits, record quota, see-other-group, cli ID_TAKEN, audit coverage")
+    _, _ = req("POST", "/admin/api/users", {"name": "rluser", "password": "rlpass1"}, token=TOKEN)
+    for i in range(10):
+        code, _ = req("POST", "/api/login", {"username": "rluser", "password": "wrong", "id": "", "uuid": "", "type": "account"}, expect=400)
+    code, body = req("POST", "/api/login", {"username": "rluser", "password": "rlpass1", "id": "", "uuid": "", "type": "account"}, expect=429)
+    check("login locked after 10 failures (429)", code == 429 and isinstance(body, dict), body)
+    _, okuser = req("POST", "/api/login", {"username": "sessuser", "password": "sesspass1", "id": "121212121", "uuid": "c2Vzcw==", "type": "account"})
+    check("other users unaffected by lockout", okuser.get("type") == "access_token", okuser)
+
+    _, tfa_user = req("POST", "/admin/api/users", {"name": "tfa2", "password": "tfa2pass"}, token=TOKEN)
+    _, tfa_en = req("POST", f"/admin/api/users/{tfa_user['id']}/tfa", {"enable": True}, token=TOKEN)
+    _, st1 = req("POST", "/api/login", {"username": "tfa2", "password": "tfa2pass", "id": "", "uuid": "", "type": "account"})
+    check("tfa2 step1 asks tfa", st1.get("tfa_type") == "tfa_check", st1)
+    for i in range(5):
+        code, _ = req("POST", "/api/login", {"username": "tfa2", "type": "email_code", "tfaCode": "000000", "secret": st1["secret"], "id": "", "uuid": ""}, expect=400)
+    code, body = req("POST", "/api/login", {"username": "tfa2", "type": "email_code", "tfaCode": "000000", "secret": st1["secret"], "id": "", "uuid": ""}, expect=429)
+    check("tfa step2 locked after 5 wrong codes", code == 429, body)
+
+    _, _ = req("PUT", "/admin/api/settings", {"record_quota_mb": 1}, token=TOKEN)
+    code, _ = req("POST", "/api/record?type=new&file=quota_test.dat", b"")
+    code, body = req("POST", "/api/record?type=part&file=quota_test.dat&offset=0&length=2097152", b"x" * 2097152, expect=400)
+    check("record quota blocks oversize upload", code == 400 and "quota" in body.get("error", ""), body)
+    req("POST", "/api/record?type=remove&file=quota_test.dat", b"")
+    _, _ = req("PUT", "/admin/api/settings", {"record_quota_mb": 0}, token=TOKEN)
+
+    _, before = req("GET", "/api/peers?current=1&pageSize=100&accessible=&status=1", token=bob_tok)
+    n_before = before.get("total", 0)
+    _, _ = req("PUT", "/admin/api/settings", {"allow_non_admin_see_other_group": True}, token=TOKEN)
+    _, after_ = req("GET", "/api/peers?current=1&pageSize=100&accessible=&status=1", token=bob_tok)
+    check("allow_non_admin_see_other_group exposes all devices", after_.get("total", 0) > n_before, (n_before, after_.get("total")))
+    _, _ = req("PUT", "/admin/api/settings", {"allow_non_admin_see_other_group": False}, token=TOKEN)
+
+    _, tok3 = req("POST", "/admin/api/api-tokens", {"name": "cli-taken"}, token=TOKEN)
+    _, dep = req("POST", "/api/devices/deploy", {"id": "224466880", "uuid": "dTE=", "pk": "cGs="}, token=tok3["token"])
+    code, body = req("POST", "/api/devices/cli", {"id": "224466880", "uuid": "b3RoZXI="}, token=tok3["token"], expect=400)
+    check("cli rejects different uuid for deployed id (ID_TAKEN)", code == 400 and "ID_TAKEN" in body.get("error", ""), body)
+    code, _ = req("POST", "/api/devices/cli", {"id": "224466880", "uuid": "dTE=", "note": "ok-cli"}, token=tok3["token"])
+    check("cli still works with matching uuid", code == 200)
+
+    _, _ = req("PUT", "/admin/api/devices/224466880", {"note": "audited"}, token=TOKEN)
+    _, al2 = req("GET", "/admin/api/audits?kind=console&current=1&pageSize=20", token=TOKEN)
+    check("device.update audited", any(x.get("action") == "device.update" for x in al2.get("data", [])), al2)
+    _, sg5 = req("GET", "/admin/api/settings", token=TOKEN)
+    check("v0.7 settings exposed", "record_quota_mb" in sg5 and "allow_non_admin_see_other_group" in sg5, sg5)
+
     print()
     if FAILS:
         print(f"FAILED: {len(FAILS)} checks")

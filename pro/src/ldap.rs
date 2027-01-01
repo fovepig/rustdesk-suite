@@ -1,7 +1,7 @@
 //! LDAP login: when enabled in settings (`ldap` JSON), users that do not exist locally are
 //! authenticated against the directory (search+bind), then auto-provisioned as local users.
 use crate::model::User;
-use crate::util::{now, ApiResult};
+use crate::util::now;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
@@ -149,6 +149,3 @@ pub fn sanitize(v: &Value) -> Value {
     }
     v
 }
-
-#[allow(dead_code)]
-pub fn check(_: ApiResult<()>) {}

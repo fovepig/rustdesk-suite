@@ -15,9 +15,7 @@ pub struct User {
     pub is_admin: bool,
     pub tfa_secret: String,
     pub tfa_enabled: bool,
-    pub tfa_pending_secret: String,
     pub third_auth_type: String,
-    pub oidc_sub: String,
     pub strategy_id: Option<i64>,
     pub admin_role_id: Option<i64>,
     pub control_role_id: Option<i64>,
@@ -40,9 +38,7 @@ impl User {
             is_admin: r.try_get::<i64, _>("is_admin")? != 0,
             tfa_secret: r.try_get("tfa_secret")?,
             tfa_enabled: r.try_get::<i64, _>("tfa_enabled")? != 0,
-            tfa_pending_secret: r.try_get("tfa_pending_secret")?,
             third_auth_type: r.try_get("third_auth_type")?,
-            oidc_sub: r.try_get("oidc_sub")?,
             strategy_id: r.try_get("strategy_id")?,
             admin_role_id: r.try_get("admin_role_id").unwrap_or(None),
             control_role_id: r.try_get("control_role_id").unwrap_or(None),
@@ -203,13 +199,35 @@ pub async fn user_name_by_id(pool: &SqlitePool, id: Option<i64>) -> Result<Strin
     Ok(name.unwrap_or_default())
 }
 
+type SettingsCache = std::sync::RwLock<std::collections::HashMap<String, (std::time::Instant, String)>>;
+
+fn settings_cache() -> &'static SettingsCache {
+    static C: std::sync::OnceLock<SettingsCache> = std::sync::OnceLock::new();
+    C.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// Short TTL so hot paths (auth, heartbeat, relay checks) avoid a SQLite round-trip per request.
+/// Same-process writes go through `set_setting`, which updates the cache write-through.
+const SETTINGS_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Read a setting value (plain string) from `settings` table.
 pub async fn setting(pool: &SqlitePool, key: &str) -> Result<String, sqlx::Error> {
+    if let Ok(c) = settings_cache().read() {
+        if let Some((ts, v)) = c.get(key) {
+            if ts.elapsed() < SETTINGS_TTL {
+                return Ok(v.clone());
+            }
+        }
+    }
     let v: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
         .bind(key)
         .fetch_optional(pool)
         .await?;
-    Ok(v.unwrap_or_default())
+    let out = v.unwrap_or_default();
+    if let Ok(mut c) = settings_cache().write() {
+        c.insert(key.to_string(), (std::time::Instant::now(), out.clone()));
+    }
+    Ok(out)
 }
 
 pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<(), sqlx::Error> {
@@ -218,6 +236,9 @@ pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<()
         .bind(value)
         .execute(pool)
         .await?;
+    if let Ok(mut c) = settings_cache().write() {
+        c.insert(key.to_string(), (std::time::Instant::now(), value.to_string()));
+    }
     Ok(())
 }
 

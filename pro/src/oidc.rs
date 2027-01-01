@@ -3,9 +3,8 @@
 //!   GET  /api/oidc/callback    (provider redirects here)
 //!   GET  /api/oidc/auth-query  -> {"error":"No authed oidc is found"} until done, then AuthBody
 use crate::model::{setting, user_by_name, User};
-use crate::util::{new_guid, now, parse_body, query_opt, rand_token, sv, ApiError, ApiResult};
-use axum::extract::State;
-use axum::Json;
+use crate::util::{now, query_opt, rand_token, sv, ApiError, ApiResult};
+use axum::http::StatusCode;
 use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
@@ -33,7 +32,6 @@ async fn fetch_discovery(issuer: &str) -> anyhow::Result<Value> {
 
 #[derive(Clone)]
 struct Provider {
-    name: String,
     issuer: String,
     client_id: String,
     client_secret: String,
@@ -41,13 +39,12 @@ struct Provider {
 }
 
 async fn provider(pool: &SqlitePool, name: &str) -> ApiResult<Provider> {
-    let row = sqlx::query("SELECT name, issuer, client_id, client_secret, scopes FROM oidc_providers WHERE name = ? AND enabled = 1")
+    let row = sqlx::query("SELECT issuer, client_id, client_secret, scopes FROM oidc_providers WHERE name = ? AND enabled = 1")
         .bind(name)
         .fetch_optional(pool)
         .await?
         .ok_or_else(|| ApiError::not_found("Unknown OIDC provider"))?;
     Ok(Provider {
-        name: row.get("name"),
         issuer: row.get("issuer"),
         client_id: row.get("client_id"),
         client_secret: row.get("client_secret"),
@@ -55,7 +52,7 @@ async fn provider(pool: &SqlitePool, name: &str) -> ApiResult<Provider> {
     })
 }
 
-fn api_base(pool: &SqlitePool, body: &Value) -> String {
+fn api_base(body: &Value) -> String {
     // Prefer the client-supplied apiDomain; fall back to settings.
     let d = sv(body, "apiDomain");
     if !d.is_empty() {
@@ -77,7 +74,7 @@ pub async fn start(pool: &SqlitePool, v: &Value) -> ApiResult<Value> {
     let auth_endpoint = disc["authorization_endpoint"]
         .as_str()
         .ok_or_else(|| ApiError::bad("OIDC discovery: no authorization_endpoint"))?;
-    let mut base = api_base(pool, v);
+    let mut base = api_base(v);
     if base.is_empty() {
         base = setting(pool, "api_base_url").await.unwrap_or_default().trim_end_matches('/').to_string();
     }
@@ -176,7 +173,7 @@ pub async fn callback(pool: &SqlitePool, q: &HashMap<String, String>) -> ApiResu
     if id_token.is_empty() {
         return Err(ApiError::bad("OIDC token response missing id_token"));
     }
-    let claims = verify_or_decode_id_token(&client, &disc, &id_token, &p.client_id).await;
+    let claims = verify_id_token(&client, &disc, &id_token, &p.client_id).await?;
     let sub = claims["sub"].as_str().unwrap_or_default().to_string();
     let email = claims["email"].as_str().unwrap_or_default().to_string();
     let name = claims["preferred_username"]
@@ -270,58 +267,48 @@ async fn find_or_create_oidc_user(
         .ok_or_else(|| ApiError::internal("failed to create oidc user"))
 }
 
-/// Verify id_token signature via JWKS when available; fall back to payload decode (with warning).
-async fn verify_or_decode_id_token(
+/// Verify the id_token signature against the provider's JWKS. Fail-closed: any failure
+/// (discovery without jwks_uri, JWKS fetch/parse error, unknown key, bad signature/claims)
+/// rejects the login instead of trusting unverified claims.
+async fn verify_id_token(
     client: &reqwest::Client,
     disc: &Value,
     token: &str,
     client_id: &str,
-) -> Value {
-    let header = jsonwebtoken::decode_header(token).ok();
-    let payload = decode_jwt_payload(token);
-    let Some(jwks_uri) = disc["jwks_uri"].as_str() else {
-        log::warn!("OIDC: no jwks_uri in discovery; id_token signature not verified");
-        return payload.unwrap_or_else(|| json!({}));
-    };
-    let Some(header) = header else {
-        return payload.unwrap_or_else(|| json!({}));
-    };
-    match async {
-        let jwks: jsonwebtoken::jwk::JwkSet = client.get(jwks_uri).send().await?.json().await?;
-        let jwk = jwks
-            .keys
-            .iter()
-            .find(|k| match (&header.kid, &k.common.key_id) {
-                (Some(kid), Some(jkid)) => kid == jkid,
-                _ => true,
-            })
-            .ok_or_else(|| anyhow::anyhow!("no matching jwk"))?
-            .clone();
-        let key = jsonwebtoken::DecodingKey::from_jwk(&jwk)?;
-        let mut val = jsonwebtoken::Validation::new(header.alg);
-        val.set_audience(&[client_id]);
-        val.validate_aud = true;
-        let data = jsonwebtoken::decode::<Value>(token, &key, &val)?;
-        Ok::<Value, anyhow::Error>(data.claims)
-    }
-    .await
-    {
-        Ok(claims) => claims,
-        Err(e) => {
-            log::warn!("OIDC id_token verification failed ({e:#}); using unverified payload");
-            payload.unwrap_or_else(|| json!({}))
-        }
-    }
-}
-
-fn decode_jwt_payload(token: &str) -> Option<Value> {
-    let part = token.split('.').nth(1)?;
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(part).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-#[allow(dead_code)]
-pub fn _unused(_: Json<Value>, _: State<SqlitePool>) {
-    let _ = (parse_body(""), new_guid());
+) -> ApiResult<Value> {
+    let header = jsonwebtoken::decode_header(token)
+        .map_err(|e| ApiError::bad(format!("OIDC: invalid id_token header: {e}")))?;
+    let jwks_uri = disc["jwks_uri"].as_str().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "OIDC discovery has no jwks_uri; refusing to accept an unverified id_token",
+        )
+    })?;
+    let jwks: jsonwebtoken::jwk::JwkSet = client
+        .get(jwks_uri)
+        .send()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("OIDC JWKS fetch failed: {e}")))?
+        .error_for_status()
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("OIDC JWKS fetch failed: {e}")))?
+        .json()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("OIDC JWKS parse failed: {e}")))?;
+    let jwk = jwks
+        .keys
+        .iter()
+        .find(|k| match (&header.kid, &k.common.key_id) {
+            (Some(kid), Some(jkid)) => kid == jkid,
+            _ => true,
+        })
+        .ok_or_else(|| ApiError::bad("OIDC id_token: no matching JWKS key"))?
+        .clone();
+    let key = jsonwebtoken::DecodingKey::from_jwk(&jwk)
+        .map_err(|e| ApiError::bad(format!("OIDC JWKS key error: {e}")))?;
+    let mut val = jsonwebtoken::Validation::new(header.alg);
+    val.set_audience(&[client_id]);
+    val.validate_aud = true;
+    let data = jsonwebtoken::decode::<Value>(token, &key, &val)
+        .map_err(|e| ApiError::bad(format!("OIDC id_token verification failed: {e}")))?;
+    Ok(data.claims)
 }

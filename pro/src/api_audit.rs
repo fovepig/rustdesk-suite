@@ -17,8 +17,8 @@ fn session_id_str(v: &Value) -> String {
     }
 }
 
-/// Returns true when this nonce was already processed within the last 5 minutes.
-async fn nonce_seen(pool: &SqlitePool, nonce: &str) -> Result<bool, sqlx::Error> {
+/// True when this nonce was already processed (dedup window cleanup runs in the background task).
+async fn nonce_exists(pool: &SqlitePool, nonce: &str) -> Result<bool, sqlx::Error> {
     if nonce.is_empty() {
         return Ok(false);
     }
@@ -26,19 +26,20 @@ async fn nonce_seen(pool: &SqlitePool, nonce: &str) -> Result<bool, sqlx::Error>
         .bind(nonce)
         .fetch_optional(pool)
         .await?;
-    if exists.is_some() {
-        return Ok(true);
+    Ok(exists.is_some())
+}
+
+/// Record the nonce only after the audit row was stored, so a failed insert can be retried.
+async fn nonce_mark(pool: &SqlitePool, nonce: &str) -> Result<(), sqlx::Error> {
+    if nonce.is_empty() {
+        return Ok(());
     }
-    let t = now();
     sqlx::query("INSERT OR REPLACE INTO audit_nonces (nonce, ts) VALUES (?, ?)")
         .bind(nonce)
-        .bind(t)
+        .bind(now())
         .execute(pool)
         .await?;
-    if t % 20 == 0 {
-        let _ = sqlx::query("DELETE FROM audit_nonces WHERE ts < ?").bind(t - 300).execute(pool).await;
-    }
-    Ok(false)
+    Ok(())
 }
 
 async fn owner_of(pool: &SqlitePool, device_id: &str) -> Option<i64> {
@@ -58,7 +59,7 @@ async fn owner_of(pool: &SqlitePool, device_id: &str) -> Option<i64> {
 pub async fn audit_conn(State(pool): State<SqlitePool>, body: String) -> ApiResult<StatusCode> {
     let v = parse_body(&body);
     let nonce = sv(&v, "nonce");
-    if nonce_seen(&pool, &nonce).await? {
+    if nonce_exists(&pool, &nonce).await? {
         return crate::util::empty_ok();
     }
     let t = now();
@@ -202,6 +203,7 @@ pub async fn audit_conn(State(pool): State<SqlitePool>, body: String) -> ApiResu
             .await?;
         }
     }
+    nonce_mark(&pool, &nonce).await?;
     crate::util::empty_ok()
 }
 
@@ -209,7 +211,7 @@ pub async fn audit_conn(State(pool): State<SqlitePool>, body: String) -> ApiResu
 pub async fn audit_file(State(pool): State<SqlitePool>, body: String) -> ApiResult<StatusCode> {
     let v = parse_body(&body);
     let nonce = sv(&v, "nonce");
-    if nonce_seen(&pool, &nonce).await? {
+    if nonce_exists(&pool, &nonce).await? {
         return crate::util::empty_ok();
     }
     let device_id = sv(&v, "id");
@@ -238,6 +240,7 @@ pub async fn audit_file(State(pool): State<SqlitePool>, body: String) -> ApiResu
     .bind(user_id)
     .execute(&pool)
     .await?;
+    nonce_mark(&pool, &nonce).await?;
     crate::util::empty_ok()
 }
 
@@ -245,7 +248,7 @@ pub async fn audit_file(State(pool): State<SqlitePool>, body: String) -> ApiResu
 pub async fn audit_alarm(State(pool): State<SqlitePool>, body: String) -> ApiResult<StatusCode> {
     let v = parse_body(&body);
     let nonce = sv(&v, "nonce");
-    if nonce_seen(&pool, &nonce).await? {
+    if nonce_exists(&pool, &nonce).await? {
         return crate::util::empty_ok();
     }
     let device_id = sv(&v, "id");
@@ -265,6 +268,7 @@ pub async fn audit_alarm(State(pool): State<SqlitePool>, body: String) -> ApiRes
     .bind(user_id)
     .execute(&pool)
     .await?;
+    nonce_mark(&pool, &nonce).await?;
     crate::util::empty_ok()
 }
 

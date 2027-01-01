@@ -25,7 +25,7 @@ use serde_json::json;
 use sqlx::SqlitePool;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
@@ -40,15 +40,12 @@ async fn app_js() -> Response {
 async fn style_css() -> Response {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE_CSS).into_response()
 }
-async fn not_found() -> Response {
-    (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response()
-}
 async fn api_not_found() -> Response {
     (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response()
 }
 
 fn app(pool: SqlitePool) -> Router {
-    Router::new()
+    let router = Router::new()
         // ---- static web console ----
         .route("/", get(index))
         .route("/invite", get(index))
@@ -162,8 +159,41 @@ fn app(pool: SqlitePool) -> Router {
         .route("/admin/api/geoip/upload", post(admin::geoip_upload))
         .fallback(api_not_found)
         .with_state(pool)
-        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
-        .layer(CorsLayer::permissive())
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
+    // CORS is closed by default (native clients and the same-origin console do not need it).
+    // Opt in with PRO_CORS_ORIGINS="https://a.example,https://b.example" (or "*" for any).
+    match cors_layer() {
+        Some(cors) => router.layer(cors),
+        None => router,
+    }
+}
+
+fn cors_layer() -> Option<CorsLayer> {
+    let raw = std::env::var("PRO_CORS_ORIGINS").unwrap_or_default();
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw == "*" {
+        log::warn!("PRO_CORS_ORIGINS=* — CORS is fully permissive (not recommended)");
+        return Some(CorsLayer::permissive());
+    }
+    let mut origins: Vec<axum::http::HeaderValue> = Vec::new();
+    for o in raw.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+        match o.parse() {
+            Ok(v) => origins.push(v),
+            Err(_) => log::warn!("ignoring invalid CORS origin: {o}"),
+        }
+    }
+    if origins.is_empty() {
+        return None;
+    }
+    Some(
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(origins))
+            .allow_methods(Any)
+            .allow_headers(Any),
+    )
 }
 
 #[tokio::main]
@@ -218,15 +248,15 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    let internal_secret_set = !crate::model::setting(&pool, "internal_secret").await.unwrap_or_default().is_empty()
+        || std::env::var("PRO_INTERNAL_SECRET").map(|s| !s.is_empty()).unwrap_or(false);
+    if !internal_secret_set {
+        log::warn!("internal gateway secret is NOT configured (settings 'internal_secret' or env PRO_INTERNAL_SECRET): /api/internal/hbbs/check accepts requests without X-Pro-Secret");
+    }
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     log::info!("rustdesk-pro v{} listening on http://{addr} (web console: / , client API base: http://{addr})", env!("CARGO_PKG_VERSION"));
     log::info!("data dir: {}", data_dir.display());
-    axum::serve(listener, app(pool)).await?;
+    axum::serve(listener, app(pool).into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
-}
-
-#[allow(dead_code)]
-async fn _unused() {
-    let _ = not_found;
 }

@@ -38,7 +38,7 @@ pub async fn hbbs_check(
             .get("x-pro-secret")
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
-        if got != expect {
+        if !crate::util::ct_eq(got.as_bytes(), expect.as_bytes()) {
             return Err(ApiError::unauthorized("invalid internal secret"));
         }
     }
@@ -212,7 +212,11 @@ async fn relay_check(pool: &SqlitePool, v: &Value) -> ApiResult<Json<Value>> {
     if let Some(map) = geo.as_object() {
         if !map.is_empty() {
             if let Ok(ipaddr) = ip.parse::<std::net::IpAddr>() {
-                if let Some(cc) = crate::geoip::lookup_country(&ipaddr) {
+                let cc = tokio::task::spawn_blocking(move || crate::geoip::lookup_country(&ipaddr))
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(cc) = cc {
                     if let Some(r) = map.get(&cc).and_then(|x| x.as_str()) {
                         if !r.is_empty() {
                             return Ok(Json(json!({"relay": r, "source": "geo", "country": cc})));
