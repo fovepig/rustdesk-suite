@@ -97,25 +97,50 @@ fn update_repo() -> String {
         .unwrap_or_else(|| "fovepig/rustdesk-suite".to_string())
 }
 
-fn rewrite_update_check(bytes: Vec<u8>) -> Vec<u8> {
-    if bytes.len() < OFFICIAL_UPDATE_SLUG.len()
-        || !bytes.windows(OFFICIAL_UPDATE_SLUG.len()).any(|w| w == OFFICIAL_UPDATE_SLUG)
-    {
+/// Replace every occurrence of `from` with `to` (fast no-op when absent).
+fn replace_bytes(bytes: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
+    if from.is_empty() || bytes.len() < from.len() || !bytes.windows(from.len()).any(|w| w == from) {
         return bytes;
     }
-    let target = format!("{}/releases/latest", update_repo()).into_bytes();
-    let mut out = Vec::with_capacity(bytes.len() + 64);
+    let mut out = Vec::with_capacity(bytes.len() + to.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i..].starts_with(OFFICIAL_UPDATE_SLUG) {
-            out.extend_from_slice(&target);
-            i += OFFICIAL_UPDATE_SLUG.len();
+        if bytes[i..].starts_with(from) {
+            out.extend_from_slice(to);
+            i += from.len();
         } else {
             out.push(bytes[i]);
             i += 1;
         }
     }
     out
+}
+
+/// Footer "rustdesk.com" link item in the official console bundle — dropped entirely.
+const FOOTER_RUSTDESK_ITEM: &[u8] =
+    br#",{key:"RustDesk",title:"rustdesk.com",href:"https://rustdesk.com",blankTarget:!0}"#;
+
+/// Serve-time rewrites for the official UI bundle (`data/webui` on disk stays untouched):
+/// 1. "new version available" check -> our repo's releases
+/// 2. hard-coded rustdesk.com references removed / redirected to our repo
+/// 3. catch-all: no `rustdesk.com` string may leak from the served bundle
+fn rewrite_ui_bundle(mut bytes: Vec<u8>) -> Vec<u8> {
+    let repo = update_repo();
+    bytes = replace_bytes(bytes, OFFICIAL_UPDATE_SLUG, format!("{repo}/releases/latest").as_bytes());
+    bytes = replace_bytes(bytes, FOOTER_RUSTDESK_ITEM, b"");
+    let releases = format!("https://github.com/{repo}/releases");
+    bytes = replace_bytes(
+        bytes,
+        b"https://rustdesk.com/docs/en/self-host/rustdesk-server-pro/license/#renewupgrade-license",
+        releases.as_bytes(),
+    );
+    bytes = replace_bytes(bytes, b"https://rustdesk.com/build/tasks/", releases.as_bytes());
+    bytes = replace_bytes(
+        bytes,
+        b"https://rustdesk.com/docs/en/self-host/client-configuration/advanced-settings/",
+        format!("https://github.com/{repo}").as_bytes(),
+    );
+    replace_bytes(bytes, b"rustdesk.com", format!("github.com/{repo}").as_bytes())
 }
 
 pub async fn static_asset(Path(path): Path<String>) -> Response {
@@ -129,7 +154,7 @@ pub async fn static_asset(Path(path): Path<String>) -> Response {
     };
     let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     if matches!(ext.as_str(), "js" | "mjs") {
-        bytes = rewrite_update_check(bytes);
+        bytes = rewrite_ui_bundle(bytes);
     }
     let ct = match ext.as_str() {
         "js" | "mjs" => "application/javascript; charset=utf-8",

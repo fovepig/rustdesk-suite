@@ -155,6 +155,9 @@ tar xzf rustdesk-server-linux-amd64.tar.gz --strip-components=2 -C data/webui am
     `api.github.com/repos/rustdesk/rustdesk-server-pro/releases/latest`；`/static/*.js` 出站时
     把该仓库 slug 替换为 `fovepig/rustdesk-suite`（环境变量 `PRO_UPDATE_REPO` 可覆盖，
     格式 `owner/name`），更新提示与链接只指向本项目 releases；`data/webui/` 磁盘文件不改。
+  - 去除官方站硬编码：`/static/*.js` 出站时删除页脚 `rustdesk.com` 链接项、把许可证/文档/
+    云构建链接改到本项目仓库（releases / 仓库首页），兜底把残余 `rustdesk.com` 全部替换为
+    `github.com/<repo>`（含 `web/` 子目录的 Web 客户端 JS）；磁盘文件不改。
   - 官方 admin 角色 `permissions` 为 `module<<8|level` 数组，原样存取并换算成本控制台 scope
     （users/devices/groups/audits/strategies/clientgen/roles）；control 角色 `info:{proto:[..]}`
     原样回显、`status` 0/1 可启停。
