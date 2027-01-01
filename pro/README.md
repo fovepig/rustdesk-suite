@@ -145,8 +145,12 @@ tar xzf rustdesk-server-linux-amd64.tar.gz --strip-components=2 -C data/webui am
   - 官方 settings 19 键：原值存 `off:{KEY}` 供 initialState 回显，同时映射内部设置
     （only_admin_access_logs、disable_new_device、deployment_required、access_require_login、
     session_expire_hours、audit_retention_days、site_name、relay_servers_list…）。
-  - 许可（LICENSE）：与官方未授权服务器一致显示 "License is not set" 横幅/弹窗；
-    **提交任意非空字符串即视为已授权 "Basic"**（无签名校验，仅控制台展示用）。
+  - 许可（LICENSE）：**后端校验、前端不硬编码**。未设置时与官方未授权服务器一致（"License is not set"
+    横幅/弹窗）；默认许可证为 `Rustdesk@dzy-lic!`（可用环境变量 `PRO_LICENSE` 覆盖），
+    提交匹配即视为已授权 "Basic"（`{max_users:100, max_peers:1000, expiry:+365d}`），
+    其他任意值 → `license.status_text = "Your license is invalid."`（官方 locale 键，中文界面"许可证无效"）。
+  - `POST /api/initialState` 的 `version` 固定上报 `1.8.8`（与所托管官方控制台同版，
+    不出现"新版本可用"提示与版本指纹差异）。
   - 官方 admin 角色 `permissions` 为 `module<<8|level` 数组，原样存取并换算成本控制台 scope
     （users/devices/groups/audits/strategies/clientgen/roles）；control 角色 `info:{proto:[..]}`
     原样回显、`status` 0/1 可启停。

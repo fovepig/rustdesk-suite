@@ -199,6 +199,23 @@ async fn apply_official_setting(pool: &SqlitePool, key: &str, value: &str) {
     }
 }
 
+/// The official console bundle we host comes from RustDesk Server Pro 1.8.8 — report the
+/// same version so the UI looks identical to an official deployment (no "new version
+/// available" hint, no version fingerprint).
+const OFFICIAL_CONSOLE_VERSION: &str = "1.8.8";
+
+/// Default licence key accepted by this compat layer (override with env `PRO_LICENSE`).
+/// Checked in the backend only — never hard-coded in the web frontend.
+const DEFAULT_LICENSE_KEY: &str = "Rustdesk@dzy-lic!";
+
+fn expected_license_key() -> String {
+    std::env::var("PRO_LICENSE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_LICENSE_KEY.to_string())
+}
+
 /// POST /api/initialState
 pub async fn initial_state(State(pool): State<SqlitePool>, headers: HeaderMap) -> Response {
     let user = match op(&pool, &headers).await {
@@ -215,7 +232,7 @@ pub async fn initial_state(State(pool): State<SqlitePool>, headers: HeaderMap) -
     let team = setting(&pool, "team_name").await.unwrap_or_default();
     let team_email = setting(&pool, "team_contact").await.unwrap_or_default();
     let mut out = json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": OFFICIAL_CONSOLE_VERSION,
         "user": user_v,
         "team": {
             "name": if team.is_empty() { "Default".to_string() } else { team },
@@ -225,19 +242,20 @@ pub async fn initial_state(State(pool): State<SqlitePool>, headers: HeaderMap) -
         "settings": settings,
     });
     if user.is_admin || has_scope(&pool, &user, "").await {
-        // Any non-empty LICENSE string counts as an active "Basic" licence: the official
-        // console then stops showing the license dialog/banner (there is no real signing
-        // authority behind this compat layer, the field is purely cosmetic here).
+        // License is validated here on the backend: empty -> official "License is not set"
+        // dialog; wrong key -> "Your license is invalid."; matching key -> active "Basic".
         let lic = setting(&pool, "off:LICENSE").await.unwrap_or_default();
         if lic.trim().is_empty() {
             out["license"] = json!({ "status_text": "License is not set" });
-        } else {
+        } else if lic.trim() == expected_license_key() {
             out["license"] = json!({
                 "type": "Basic",
                 "max_users": 100,
                 "max_peers": 1000,
                 "expiry": now() + 365 * 86400,
             });
+        } else {
+            out["license"] = json!({ "status_text": "Your license is invalid." });
         }
     }
     Json(out).into_response()
