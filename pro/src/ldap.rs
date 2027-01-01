@@ -140,7 +140,6 @@ pub async fn authenticate(pool: &SqlitePool, username: &str, password: &str) -> 
     Ok(crate::model::user_by_name(pool, username).await?)
 }
 
-#[allow(dead_code)]
 pub fn sanitize(v: &Value) -> Value {
     // Return config for admin UI with the bind password masked.
     let mut v = v.clone();

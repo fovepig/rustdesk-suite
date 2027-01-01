@@ -915,6 +915,10 @@ async function viewSettings() {
         <div class="form-row"><label>录像总配额 MB（0 = 不限；默认 1024）</label><input type="number" id="st-quota" value="${esc(st.record_quota_mb || '')}" placeholder="1024"></div>
       </div>
       <div class="form-row"><label>内部网关密钥（hbbs 联动，PRO_API_SECRET）</label><input type="text" id="st-secret" value="${esc(st.internal_secret || '')}" placeholder="留空则不校验（启动时会警告）"></div>
+      <div class="form-row2">
+        <div class="form-row"><label>受信反向代理（trusted_proxies，逗号分隔 IP/CIDR；留空 = local：回环/内网/链路本地/CGNAT；WAF 部署时把 WAF 出口加进来，按真实客户端 IP 限速）</label><input type="text" id="st-proxies" value="${esc(st.trusted_proxies || '')}" placeholder="local 或 local,172.18.0.0/16"></div>
+        <div class="form-row"><label>客户端 IP 头（ip_header；留空 = X-Real-IP 优先再 X-Forwarded-For；none = 禁用）</label><input type="text" id="st-ipheader" value="${esc(st.ip_header || '')}" placeholder="留空默认 / none"></div>
+      </div>
       <button class="btn primary" id="st-save">保存基础设置</button>
     </div>
 
@@ -1034,6 +1038,8 @@ async function viewSettings() {
         audit_retention_days: Number($('#st-audret').value) || 0,
         record_quota_mb: $('#st-quota').value.trim(),
         internal_secret: $('#st-secret').value.trim(),
+        trusted_proxies: $('#st-proxies').value.trim(),
+        ip_header: $('#st-ipheader').value.trim(),
       });
       toast('已保存');
     } catch (e) { toast(e.message, true); }

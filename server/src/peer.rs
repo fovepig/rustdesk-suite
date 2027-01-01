@@ -138,14 +138,26 @@ impl PeerMap {
     }
 
     /// Find a peer id whose registered socket address uses `ip` (used by the pro access gate).
-    /// Scans under the map read lock without cloning entries; peers currently write-locked are skipped.
+    /// Cheap scan: peers that are momentarily write-locked are collected and awaited after the
+    /// map lock is released (no full-map clone, no lock held across await).
     pub(crate) async fn find_by_ip(&self, ip: IpAddr) -> Option<String> {
-        let map = self.map.read().await;
-        for (id, peer) in map.iter() {
-            if let Ok(p) = peer.try_read() {
-                if p.socket_addr.ip() == ip {
-                    return Some(id.clone());
+        let mut missed: Vec<(String, LockPeer)> = Vec::new();
+        {
+            let map = self.map.read().await;
+            for (id, peer) in map.iter() {
+                match peer.try_read() {
+                    Ok(p) => {
+                        if p.socket_addr.ip() == ip {
+                            return Some(id.clone());
+                        }
+                    }
+                    Err(_) => missed.push((id.clone(), peer.clone())),
                 }
+            }
+        }
+        for (id, peer) in missed {
+            if peer.read().await.socket_addr.ip() == ip {
+                return Some(id);
             }
         }
         None

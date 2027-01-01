@@ -6,6 +6,7 @@ mod api_deploy;
 mod api_group;
 mod api_sync;
 mod auth;
+mod clientip;
 mod db;
 mod geoip;
 mod internal;

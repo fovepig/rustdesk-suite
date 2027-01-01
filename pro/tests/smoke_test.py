@@ -15,16 +15,16 @@ UUID = "dXVpZC1zbW9rZQ=="
 FAILS = []
 
 
-def req(method, path, body=None, token=None, raw=False, expect=200):
+def req(method, path, body=None, token=None, raw=False, expect=200, headers=None):
     url = BASE + path
     data = None
-    headers = {}
+    hdrs = dict(headers or {})
     if body is not None:
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
-        headers["Content-Type"] = "application/json"
+        hdrs["Content-Type"] = "application/json"
     if token:
-        headers["Authorization"] = "Bearer " + token
-    r = urllib.request.Request(url, data=data, headers=headers, method=method)
+        hdrs["Authorization"] = "Bearer " + token
+    r = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
         resp = urllib.request.urlopen(r, timeout=15)
         code = resp.status
@@ -674,10 +674,14 @@ def main():
     _, tfa_en = req("POST", f"/admin/api/users/{tfa_user['id']}/tfa", {"enable": True}, token=TOKEN)
     _, st1 = req("POST", "/api/login", {"username": "tfa2", "password": "tfa2pass", "id": "", "uuid": "", "type": "account"})
     check("tfa2 step1 asks tfa", st1.get("tfa_type") == "tfa_check", st1)
-    for i in range(5):
+    for i in range(10):
         code, _ = req("POST", "/api/login", {"username": "tfa2", "type": "email_code", "tfaCode": "000000", "secret": st1["secret"], "id": "", "uuid": ""}, expect=400)
     code, body = req("POST", "/api/login", {"username": "tfa2", "type": "email_code", "tfaCode": "000000", "secret": st1["secret"], "id": "", "uuid": ""}, expect=429)
-    check("tfa step2 locked after 5 wrong codes", code == 429, body)
+    check("tfa step2 locked after 10 wrong codes (per user)", code == 429, body)
+    _, st2 = req("POST", "/api/login", {"username": "tfa2", "password": "tfa2pass", "id": "", "uuid": "", "type": "account"})
+    check("tfa2 re-login issues a new secret", st2.get("tfa_type") == "tfa_check" and st2.get("secret") != st1.get("secret"), st2)
+    code, body = req("POST", "/api/login", {"username": "tfa2", "type": "email_code", "tfaCode": "000000", "secret": st2["secret"], "id": "", "uuid": ""}, expect=429)
+    check("R1: fresh secret does not reset the code limit (per-user)", code == 429, body)
 
     _, _ = req("PUT", "/admin/api/settings", {"record_quota_mb": 1}, token=TOKEN)
     code, _ = req("POST", "/api/record?type=new&file=quota_test.dat", b"")
@@ -705,6 +709,33 @@ def main():
     check("device.update audited", any(x.get("action") == "device.update" for x in al2.get("data", [])), al2)
     _, sg5 = req("GET", "/admin/api/settings", token=TOKEN)
     check("v0.7 settings exposed", "record_quota_mb" in sg5 and "allow_non_admin_see_other_group" in sg5, sg5)
+
+    print("== v0.8: trusted proxy client IP for login rate limiting")
+    _, _ = req("POST", "/admin/api/users", {"name": "hdrtest", "password": "hdrpass1"}, token=TOKEN)
+    _, _ = req("PUT", "/admin/api/settings", {"trusted_proxies": "10.0.0.0/8"}, token=TOKEN)
+    for i in range(10):
+        code, _ = req("POST", "/api/login", {"username": "hdrtest", "password": "wrong", "id": "", "uuid": "", "type": "account"}, headers={"X-Real-IP": "203.0.113.5"}, expect=400)
+    code, body = req("POST", "/api/login", {"username": "hdrtest", "password": "hdrpass1", "id": "", "uuid": "", "type": "account"}, headers={"X-Real-IP": "203.0.113.6"}, expect=429)
+    check("untrusted X-Real-IP is ignored (peer IP used)", code == 429, body)
+
+    _, _ = req("PUT", "/admin/api/settings", {"trusted_proxies": ""}, token=TOKEN)  # default: local
+    _, _ = req("POST", "/admin/api/users", {"name": "hdrtest2", "password": "hdrpass2"}, token=TOKEN)
+    for i in range(10):
+        code, _ = req("POST", "/api/login", {"username": "hdrtest2", "password": "wrong", "id": "", "uuid": "", "type": "account"}, headers={"X-Real-IP": "203.0.113.5"}, expect=400)
+    _, hok = req("POST", "/api/login", {"username": "hdrtest2", "password": "hdrpass2", "id": "", "uuid": "", "type": "account"}, headers={"X-Real-IP": "203.0.113.6"})
+    check("trusted X-Real-IP is honoured (per real client IP)", hok.get("type") == "access_token", hok)
+    code, body = req("POST", "/api/login", {"username": "hdrtest2", "password": "hdrpass2", "id": "", "uuid": "", "type": "account"}, headers={"X-Real-IP": "203.0.113.5"}, expect=429)
+    check("forwarded IP keeps its own lockout", code == 429, body)
+
+    _, _ = req("POST", "/admin/api/users", {"name": "hdrtest3", "password": "hdrpass3"}, token=TOKEN)
+    for i in range(10):
+        code, _ = req("POST", "/api/login", {"username": "hdrtest3", "password": "wrong", "id": "", "uuid": "", "type": "account"}, headers={"X-Forwarded-For": "198.51.100.1, 203.0.113.7"}, expect=400)
+    _, hok3 = req("POST", "/api/login", {"username": "hdrtest3", "password": "hdrpass3", "id": "", "uuid": "", "type": "account"}, headers={"X-Forwarded-For": "198.51.100.1, 203.0.113.8"})
+    check("X-Forwarded-For right-most IP drives the lockout", hok3.get("type") == "access_token", hok3)
+    code, _ = req("POST", "/api/login", {"username": "hdrtest3", "password": "hdrpass3", "id": "", "uuid": "", "type": "account"}, headers={"X-Forwarded-For": "198.51.100.1, 203.0.113.7"}, expect=429)
+    check("locked forwarded IP rejected", code == 429)
+    _, sg6 = req("GET", "/admin/api/settings", token=TOKEN)
+    check("v0.8 settings exposed", "trusted_proxies" in sg6 and "ip_header" in sg6, sg6)
 
     print()
     if FAILS:

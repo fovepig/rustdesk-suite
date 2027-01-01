@@ -32,7 +32,7 @@ pro/
 │   ├── totp.rs        RFC 6238 TOTP（HMAC-SHA1，30s，6 位）
 │   └── util.rs        JSON 提取、分页、ApiError
 ├── web/               内置 Web 控制台（纯 HTML/CSS/JS，include_str! 打进二进制；含公开 /invite 设密页）
-├── tests/smoke_test.py  端到端冒烟测试（客户端契约 + 控制台 API + 角色/网关/邀请/备用码/用户分组/会话/内置 SMTP sink + 限速/配额，165+ 断言）
+├── tests/smoke_test.py  端到端冒烟测试（客户端契约 + 控制台 API + 角色/网关/邀请/备用码/用户分组/会话/内置 SMTP sink + 限速/配额，185+ 断言）
 └── Cargo.toml
 ```
 
@@ -44,12 +44,13 @@ pro/
 | 功能 | 官方 Pro | 本项目 | 说明 |
 | --- | --- | --- | --- |
 | 客户端账号登录（UserModel.login/currentUser/logout） | ✅ | ✅ | 不透明 Bearer 令牌、滑动 7 天过期、401 语义与客户端一致 |
-| 登录防爆破 / 限速（ENABLE_IP_BLOCKER 等） | ✅ | ✅ | `/api/login` 按 (IP,用户名) 10 次/10 分钟、按 IP 50 次/10 分钟锁定（429）；2FA/邮箱验证码 每个 pending secret 5 次/10 分钟 |
+| 登录防爆破 / 限速（ENABLE_IP_BLOCKER 等） | ✅ | ✅ | `/api/login` 按 (IP,用户名) 10 次/10 分钟、按 IP 50 次/10 分钟锁定（429）；2FA/邮箱验证码按 **user_id 跨 secret 累计** 10 次/10 分钟（重新登录换 secret 不会重置，同时计入 IP 计数） |
+| 受信代理识别真实客户端 IP（TRUSTED_PROXY_CIDRS / IP_HEADER 等价） | ✅ | ✅ | `trusted_proxies`（默认 `local` = 回环/内网/链路本地/CGNAT）+ `ip_header`（默认 X-Real-IP→X-Forwarded-For，`none` 禁用）设置，与 hbbs 1.1.17 同模型；限速按真实客户端 IP（WAF 后不会全站共享一个 IP 额度） |
 | 登录错误/禁用/未验证状态 | ✅ | ✅ | 400/401 + `{"error": ...}` |
 | 2FA（TOTP）登录二步 | ✅ | ✅ | `email_check`/`tfa_check` 流程 + `secret` 二步校验 |
 | 2FA 强制新用户（NEW_USER_ENFORCE_TFA） | ✅ | ✅ | 新用户自动生成 TOTP 并强制校验；OIDC 用户豁免 |
 | 2FA 备用码（一次性恢复码） | ✅ | ✅ | 控制台生成 8 个备用码（哈希存储，登录二步可用，单次消费） |
-| OIDC 单点登录（授权码+轮询） | ✅ | ✅ | `common-oidc` login-options、discovery、**JWKS 验签 fail-closed**（缺 jwks_uri/验签失败一律拒绝，不信任未验签 claims）、自动建号 |
+| OIDC 单点登录（授权码+轮询） | ✅ | ✅ | `common-oidc` login-options、discovery（1h 缓存）、**JWKS 验签 fail-closed**（缺 jwks_uri/验签失败一律拒绝；JWKS 缓存 10 分钟、kid 未命中强制刷新；校验 aud/exp/iss）、自动建号 |
 | LDAP 登录 | ✅ | ✅ | ldap:// 搜索+bind，登录时回退并自动建本地用户 |
 | SMTP 配置 + 测试发信 | ✅ | ✅ | 设置页 SMTP（starttls/tls/none）+ 测试邮件 |
 | 用户邀请（一次性设密链接 + 邮件） | ✅ | ✅ | 控制台「邀请」生成 7 天一次性链接；配 SMTP 可发信；公开 /invite 页面设密 |
@@ -100,6 +101,12 @@ pro/
 > （`PRO_CORS_ORIGINS` 显式开启）、内部密钥常量时间比较+未配置启动告警、cli 部署 ID 冲突检查。
 > 性能（v0.7）：设置/角色 scope 短 TTL 缓存、设备/用户/地址簿列表批量化去 N+1、geoip 查找移出
 > async 线程、hbbs 打洞主控识别免全表克隆、hbbs 每分钟限流、SQLite `user_version` 迁移标记。
+>
+> 二轮审查整改（v0.8）：验证码限速改按 user_id 跨 secret 累计（堵住“重新登录换 secret 重置计数”）；
+> 受信代理 `trusted_proxies`/`ip_header`（同 hbbs 模型）→ WAF 后按真实客户端 IP 限速；
+> OIDC 增加 iss 校验、JWKS 10 分钟缓存（kid 未命中强制刷新）、discovery 1h TTL；
+> geoip admin 端点文件 IO 移入 spawn_blocking；hbbs find_by_ip 写锁 peer 延迟补查；
+> 仓库卫生：`.gitattributes` + 全仓 LF 统一、移除误提交的 `__pycache__/*.pyc`。
 >
 > 端口与 WAF 接入说明见 [docs/PORTS.md](../docs/PORTS.md)。
 >

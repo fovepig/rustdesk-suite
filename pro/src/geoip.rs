@@ -156,8 +156,12 @@ pub async fn download(pool: &SqlitePool) -> ApiResult<Value> {
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("geoip download read failed: {e}")))?;
-    let (size, build_epoch) = save_bytes(&bytes)?;
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("geoip download read failed: {e}")))?
+        .to_vec();
+    let (size, build_epoch) = match tokio::task::spawn_blocking(move || save_bytes(&bytes)).await {
+        Ok(r) => r?,
+        Err(e) => return Err(ApiError::internal(format!("geoip save task: {e}"))),
+    };
     log::info!("geoip db updated: {} bytes, build_epoch={}, proxied={}", size, build_epoch, !proxy.is_empty());
     // Never echo the proxy address back (it may be a private host); only report whether one was used.
     Ok(json!({

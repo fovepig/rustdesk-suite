@@ -61,12 +61,16 @@ pub async fn login_options(State(pool): State<SqlitePool>) -> ApiResult<Json<Val
 pub async fn login(
     State(pool): State<SqlitePool>,
     ConnectInfo(caddr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     body: String,
 ) -> ApiResult<Response> {
     let v = parse_body(&body);
     let typ = sv(&v, "type");
+    // Real client IP for rate limiting: forwarding headers count only from trusted proxies
+    // (settings `trusted_proxies` / `ip_header`; same model as hbbs IP_HEADER/TRUSTED_PROXY_CIDRS).
+    let ip = crate::clientip::resolve(&pool, &headers, caddr.ip()).await.to_string();
     if typ == "email_code" || typ == "tfa_code" {
-        return login_second_step(&pool, v).await;
+        return login_second_step(&pool, v, &ip).await;
     }
     let username = sv(&v, "username");
     let password = sv(&v, "password");
@@ -74,9 +78,8 @@ pub async fn login(
         return Err(ApiError::bad("User not exist"));
     }
     // Brute-force protection: per (ip, username) and per ip failure windows.
-    let ip = caddr.ip().to_string();
-    let user_key = format!("login:{ip}:{}", username.to_lowercase());
     let ip_key = format!("login-ip:{ip}");
+    let user_key = format!("login:{ip}:{}", username.to_lowercase());
     let too_many = "Too many failed attempts, please try again later";
     if !crate::util::rate_allowed(&user_key, 10, 600) || !crate::util::rate_allowed(&ip_key, 50, 600) {
         return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, too_many));
@@ -184,26 +187,45 @@ pub async fn login(
     finish_login(&pool, &mut user, &v).await
 }
 
-async fn login_second_step(pool: &SqlitePool, v: Value) -> ApiResult<Response> {
+async fn login_second_step(pool: &SqlitePool, v: Value, ip: &str) -> ApiResult<Response> {
     let secret = sv(&v, "secret");
     let username = sv(&v, "username");
     let code = {
         let c = sv(&v, "tfaCode");
         if c.is_empty() { sv(&v, "verificationCode") } else { c }
     };
-    // Verification-code brute-force protection: at most 5 wrong codes per pending secret.
-    let code_key = format!("code:{secret}");
-    if !crate::util::rate_allowed(&code_key, 5, 600) {
-        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "Too many failed attempts, please try again later"));
-    }
-    // E-mail verification code flow (password verified on step 1, code mailed to the user).
-    if let Some((user_id, expected, created_at)) = sqlx::query_as::<_, (i64, String, i64)>(
+    // Resolve the pending login first so brute-force counters are keyed by USER + client IP.
+    // (A fresh `secret` is issued on every step-1 login; per-secret counters could be reset
+    // simply by logging in again with the account password.)
+    let email_pending = sqlx::query_as::<_, (i64, String, i64)>(
         "SELECT user_id, code, created_at FROM email_codes WHERE secret = ?",
     )
     .bind(&secret)
     .fetch_optional(pool)
-    .await?
+    .await?;
+    let tfa_pending = if email_pending.is_none() {
+        sqlx::query_as::<_, (i64, i64)>("SELECT user_id, created_at FROM tfa_pending WHERE secret = ?")
+            .bind(&secret)
+            .fetch_optional(pool)
+            .await?
+    } else {
+        None
+    };
+    let pending_uid: i64 = match (&email_pending, &tfa_pending) {
+        (Some((uid, _, _)), _) => *uid,
+        (_, Some((uid, _))) => *uid,
+        _ => return Err(ApiError::bad("Verification expired, please retry")),
+    };
+    let too_many = "Too many failed attempts, please try again later";
+    let code_user_key = format!("code-user:{pending_uid}");
+    let ip_key = format!("login-ip:{ip}");
+    if !crate::util::rate_allowed(&code_user_key, 10, 600)
+        || !crate::util::rate_allowed(&ip_key, 50, 600)
     {
+        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, too_many));
+    }
+    // E-mail verification code flow (password verified on step 1, code mailed to the user).
+    if let Some((user_id, expected, created_at)) = email_pending {
         if now() - created_at > 600 {
             return Err(ApiError::bad("Verification expired, please retry"));
         }
@@ -211,25 +233,19 @@ async fn login_second_step(pool: &SqlitePool, v: Value) -> ApiResult<Response> {
             .await?
             .ok_or_else(|| ApiError::bad("User not exist"))?;
         if code.trim() != expected {
-            crate::util::rate_fail(&code_key, 600);
+            crate::util::rate_fail(&code_user_key, 600);
+            crate::util::rate_fail(&ip_key, 600);
             return Err(ApiError::bad("Wrong code"));
         }
-        crate::util::rate_clear(&code_key);
+        crate::util::rate_clear(&code_user_key);
         sqlx::query("DELETE FROM email_codes WHERE secret = ?").bind(&secret).execute(pool).await?;
         if user.status == 0 {
             return Err(ApiError::bad("Account is disabled"));
         }
         return finish_login(pool, &mut user, &v).await;
     }
-    let Some((user_id, created_at)) = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT user_id, created_at FROM tfa_pending WHERE secret = ?",
-    )
-    .bind(&secret)
-    .fetch_optional(pool)
-    .await?
-    else {
-        return Err(ApiError::bad("Verification expired, please retry"));
-    };
+    let (user_id, created_at) =
+        tfa_pending.ok_or_else(|| ApiError::bad("Verification expired, please retry"))?;
     if now() - created_at > 600 {
         return Err(ApiError::bad("Verification expired, please retry"));
     }
@@ -244,10 +260,11 @@ async fn login_second_step(pool: &SqlitePool, v: Value) -> ApiResult<Response> {
     };
     let code_ok = crate::totp::verify(&sec, &code) || crate::auth::verify_backup_code(pool, user.id, &code).await;
     if !code_ok {
-        crate::util::rate_fail(&code_key, 600);
+        crate::util::rate_fail(&code_user_key, 600);
+        crate::util::rate_fail(&ip_key, 600);
         return Err(ApiError::bad("Wrong code"));
     }
-    crate::util::rate_clear(&code_key);
+    crate::util::rate_clear(&code_user_key);
     sqlx::query("DELETE FROM tfa_pending WHERE secret = ?")
         .bind(&secret)
         .execute(pool)

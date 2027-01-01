@@ -31,12 +31,18 @@
    WAF 需把 body 上限调到 ≥32MB，或对上述路径做例外（尤其 `backup` 响应不要压缩改写）。
 3. **不要缓存/改写**：`/api/*`、`/admin/api/*` 全部动态；`/api/record` 是二进制原始 body
    （不带 JSON Content-Type），反代不要强制 JSON 解析或缓冲重放。
-4. **透传头**：不要剥掉 `Authorization`、`Content-Type`、`X-Pro-Secret`；
-   可选保留 `X-Real-IP` / `X-Forwarded-For`（pro 目前不依赖该头，审计 IP 主要来自客户端上报）。
+4. **透传头**：不要剥掉 `Authorization`、`Content-Type`、`X-Pro-Secret`；反代应设置/透传
+   `X-Real-IP`（或 `X-Forwarded-For`）——pro 在 `trusted_proxies` 命中时用它识别真实客户端 IP
+   做登录限速（见第 7 条）；未配受信代理时该头被忽略。
 5. **hbbs → pro 的内部调用**：`hbbs` 用 `PRO_API_URL` 访问 `pro /api/internal/hbbs/check`
    （`X-Pro-Secret` 头认证）。**让 hbbs 走内网地址直连 pro（如 docker 网络 `http://pro:21114`），
    不要绕公网/WAF**；若 hbbs 与 pro 分机部署，请保证该内网端口可达。
 6. **自定义客户端脚本**：脚本里的 `api-server` 写 HTTPS 域名即可；`key` 就是 hbbs 的 `id_ed25519.pub`。
+7. **受信代理（限速按真实客户端 IP）**：pro 的登录/验证码限速按“客户端 IP”计数。放在 WAF/nginx
+   反代后面时，请在控制台「设置 → 基础设置 → 受信反向代理（trusted_proxies）」填 WAF/反代出口的
+   IP/CIDR（默认 `local` 已含回环与内网网段，如反代与 pro 同机/同 docker 网络无需改）；
+   `ip_header` 默认依次读 `X-Real-IP`、`X-Forwarded-For`（取最右侧非受信地址）。
+   配好后每个真实客户端独立计数，避免“全站共用一个代理 IP 额度”被误锁。从非受信来源伪造该头会被忽略。
 
 ## 3. 不需要公网 / 仅内部使用的端口
 

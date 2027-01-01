@@ -10,24 +10,68 @@ use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-fn discovery_cache() -> &'static Mutex<HashMap<String, Value>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
+const DISCOVERY_TTL: i64 = 3600;
+const JWKS_TTL: i64 = 600;
+
+fn discovery_cache() -> &'static Mutex<HashMap<String, (i64, Value)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (i64, Value)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 async fn fetch_discovery(issuer: &str) -> anyhow::Result<Value> {
     if let Ok(cache) = discovery_cache().lock() {
-        if let Some(v) = cache.get(issuer) {
-            return Ok(v.clone());
+        if let Some((ts, v)) = cache.get(issuer) {
+            if now() - *ts < DISCOVERY_TTL {
+                return Ok(v.clone());
+            }
         }
     }
     let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build()?;
     let v: Value = client.get(&url).send().await?.error_for_status()?.json().await?;
     if let Ok(mut cache) = discovery_cache().lock() {
-        cache.insert(issuer.to_string(), v.clone());
+        cache.insert(issuer.to_string(), (now(), v.clone()));
     }
     Ok(v)
+}
+
+type JwksCache = Mutex<HashMap<String, (i64, std::sync::Arc<jsonwebtoken::jwk::JwkSet>)>>;
+
+fn jwks_cache() -> &'static JwksCache {
+    static CACHE: OnceLock<JwksCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Cached JWKS (JWKS_TTL); `force` bypasses the cache (used when a kid is not found).
+async fn fetch_jwks(
+    client: &reqwest::Client,
+    uri: &str,
+    force: bool,
+) -> ApiResult<std::sync::Arc<jsonwebtoken::jwk::JwkSet>> {
+    if !force {
+        if let Ok(cache) = jwks_cache().lock() {
+            if let Some((ts, set)) = cache.get(uri) {
+                if now() - *ts < JWKS_TTL {
+                    return Ok(set.clone());
+                }
+            }
+        }
+    }
+    let set: jsonwebtoken::jwk::JwkSet = client
+        .get(uri)
+        .send()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("OIDC JWKS fetch failed: {e}")))?
+        .error_for_status()
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("OIDC JWKS fetch failed: {e}")))?
+        .json()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("OIDC JWKS parse failed: {e}")))?;
+    let arc = std::sync::Arc::new(set);
+    if let Ok(mut cache) = jwks_cache().lock() {
+        cache.insert(uri.to_string(), (now(), arc.clone()));
+    }
+    Ok(arc)
 }
 
 #[derive(Clone)]
@@ -284,30 +328,31 @@ async fn verify_id_token(
             "OIDC discovery has no jwks_uri; refusing to accept an unverified id_token",
         )
     })?;
-    let jwks: jsonwebtoken::jwk::JwkSet = client
-        .get(jwks_uri)
-        .send()
-        .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("OIDC JWKS fetch failed: {e}")))?
-        .error_for_status()
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("OIDC JWKS fetch failed: {e}")))?
-        .json()
-        .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("OIDC JWKS parse failed: {e}")))?;
-    let jwk = jwks
-        .keys
-        .iter()
-        .find(|k| match (&header.kid, &k.common.key_id) {
-            (Some(kid), Some(jkid)) => kid == jkid,
-            _ => true,
-        })
-        .ok_or_else(|| ApiError::bad("OIDC id_token: no matching JWKS key"))?
-        .clone();
+    let find_key = |set: &jsonwebtoken::jwk::JwkSet| -> Option<jsonwebtoken::jwk::Jwk> {
+        set.keys
+            .iter()
+            .find(|k| match (&header.kid, &k.common.key_id) {
+                (Some(kid), Some(jkid)) => kid == jkid,
+                _ => true,
+            })
+            .cloned()
+    };
+    let mut jwks = fetch_jwks(client, jwks_uri, false).await?;
+    let mut jwk = find_key(&jwks);
+    if jwk.is_none() {
+        // Key rotation: force one refresh before giving up.
+        jwks = fetch_jwks(client, jwks_uri, true).await?;
+        jwk = find_key(&jwks);
+    }
+    let jwk = jwk.ok_or_else(|| ApiError::bad("OIDC id_token: no matching JWKS key"))?;
     let key = jsonwebtoken::DecodingKey::from_jwk(&jwk)
         .map_err(|e| ApiError::bad(format!("OIDC JWKS key error: {e}")))?;
     let mut val = jsonwebtoken::Validation::new(header.alg);
     val.set_audience(&[client_id]);
     val.validate_aud = true;
+    if let Some(iss) = disc["issuer"].as_str() {
+        val.set_issuer(&[iss.to_string()]);
+    }
     let data = jsonwebtoken::decode::<Value>(token, &key, &val)
         .map_err(|e| ApiError::bad(format!("OIDC id_token verification failed: {e}")))?;
     Ok(data.claims)

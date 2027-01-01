@@ -1033,6 +1033,8 @@ pub async fn settings_get(State(pool): State<SqlitePool>, headers: HeaderMap) ->
         "geo_rules": crate::model::json_setting(&pool, "geo_rules").await,
         "geoip_proxy": setting(&pool, "geoip_proxy").await.unwrap_or_default(),
         "geoip_url": setting(&pool, "geoip_url").await.unwrap_or_default(),
+        "trusted_proxies": setting(&pool, "trusted_proxies").await.unwrap_or_default(),
+        "ip_header": setting(&pool, "ip_header").await.unwrap_or_default(),
         "ldap": ldap,
         "smtp": smtp,
     })))
@@ -1048,7 +1050,7 @@ pub async fn settings_put(
     for key in [
         "site_name", "api_base_url", "max_peer_one_ab", "session_expire_hours", "audit_retention_days",
         "internal_secret", "hbbs_public_key", "notice", "team_name", "team_contact", "team_note",
-        "geoip_proxy", "geoip_url", "record_quota_mb",
+        "geoip_proxy", "geoip_url", "record_quota_mb", "trusted_proxies", "ip_header",
     ] {
         if let Some(val) = v.get(key) {
             let s = match val {
@@ -2148,7 +2150,9 @@ pub async fn team_info(State(pool): State<SqlitePool>, headers: HeaderMap) -> Ap
 /// GET /admin/api/geoip/status
 pub async fn geoip_status(State(pool): State<SqlitePool>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     require_scope(&pool, &headers, "settings").await?;
-    let mut v = crate::geoip::status_json();
+    let mut v = tokio::task::spawn_blocking(crate::geoip::status_json)
+        .await
+        .unwrap_or_else(|_| json!({"present": false}));
     if let Some(obj) = v.as_object_mut() {
         obj.insert("proxy".into(), json!(setting(&pool, "geoip_proxy").await.unwrap_or_default()));
         obj.insert("url".into(), json!(crate::geoip::effective_url(&pool).await));
@@ -2172,9 +2176,15 @@ pub async fn geoip_upload(
     body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
     let admin_user = require_scope(&pool, &headers, "settings").await?;
-    let (size, build_epoch) = crate::geoip::save_bytes(&body)?;
+    let bytes = body.to_vec();
+    let (size, build_epoch) = match tokio::task::spawn_blocking(move || crate::geoip::save_bytes(&bytes)).await {
+        Ok(r) => r?,
+        Err(e) => return Err(ApiError::internal(format!("geoip save task: {e}"))),
+    };
     audit_admin(&pool, &admin_user, "geoip.upload", json!({"size": size})).await;
-    let mut out = crate::geoip::status_json();
+    let mut out = tokio::task::spawn_blocking(crate::geoip::status_json)
+        .await
+        .unwrap_or_else(|_| json!({"present": false}));
     out["ok"] = json!(true);
     out["build_epoch"] = json!(build_epoch);
     Ok(Json(out))

@@ -75,7 +75,7 @@ API 服务器（控制面）=`http://<host>:21114`（HTTPS 反代时填 https �
 `server/` 的 hbbs 另有可选联动补丁（`PRO_API_URL`）：DEPLOYMENT_REQUIRED / DISABLE_NEW_DEVICE /
 ACCESS_REQUIRE_LOGIN / ONLY_ADMIN_ACCESS_UNASSIGNED / ID_CHANGE_SUPPORT / 控制角色与用户分组授权 /
 geo 中继选择在 hbbs 侧生效。
-客户端接口契约由 `pro/tests/smoke_test.py` 140+ 断言端到端覆盖（含内置 SMTP sink 测邮件全流程）；
+客户端接口契约由 `pro/tests/smoke_test.py` 185+ 断言端到端覆盖（含内置 SMTP sink 测邮件全流程）；
 `tools/hbbs_gate_test.py` 用原始 protobuf 报文验证 hbbs 联动。
 
 许可证：AGPL-3.0（同上游 client/server）。
