@@ -155,6 +155,7 @@ fn app(pool: SqlitePool) -> Router {
         .route("/admin/api/custom-clients/{id}", put(admin::custom_client_update).delete(admin::custom_client_delete))
         .route("/admin/api/custom-clients/{id}/render", post(admin::custom_client_render))
         .route("/admin/api/backup", get(admin::backup))
+        .route("/admin/api/team-info", get(admin::team_info))
         .fallback(api_not_found)
         .with_state(pool)
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))

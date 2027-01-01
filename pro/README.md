@@ -31,7 +31,7 @@ pro/
 │   ├── totp.rs        RFC 6238 TOTP（HMAC-SHA1，30s，6 位）
 │   └── util.rs        JSON 提取、分页、ApiError
 ├── web/               内置 Web 控制台（纯 HTML/CSS/JS，include_str! 打进二进制；含公开 /invite 设密页）
-├── tests/smoke_test.py  端到端冒烟测试（客户端契约 + 控制台 API + 角色/网关/邀请/备用码/用户分组/会话/内置 SMTP sink，140+ 断言）
+├── tests/smoke_test.py  端到端冒烟测试（客户端契约 + 控制台 API + 角色/网关/邀请/备用码/用户分组/会话/内置 SMTP sink，155+ 断言）
 └── Cargo.toml
 ```
 
@@ -74,12 +74,12 @@ pro/
 | 会话录像上传 `/api/record` | ✅ | ✅ | new/part/tail/remove；控制台列表/下载/删除 |
 | 服务器 API 令牌（Tokens） | ✅ | ✅ | 控制台生成 `rdpro_...`、哈希存储 |
 | 自定义客户端生成器 + 版本管理 | ✅ | ✅ 等价实现 | 保存客户端配置（名称/服务器/Key/**preset-\* 预置分配**），每次编辑版本号 +1；一键生成 `RustDesk2.toml` + Win/mac/Linux 配置脚本（代替云构建签名安装包；预置分配在首次 sysinfo 上报时自动绑定用户/分组/地址簿） |
-| 多中继/中继 geo 规则（CIDR→中继） | ✅ | ✅ 基础 | `relay_rules` 设置；hbbs 打洞/RelayResponse 时按客户端 IP 覆盖中继（hbr 多中继+IP 规则，代替官方 GeoIP 库） |
+| 多中继/中继 geo 规则（CIDR→中继） | ✅ | ✅ 基础 | `relay_rules` 设置（JSON 或每行 `CIDR relay` 批量粘贴）；hbbs 打洞/RelayResponse 时按客户端 IP 覆盖中继（IP 规则代替官方 GeoIP 库） |
 | 服务器公钥展示 / 生成器默认 Key | ✅ | ✅ 基础 | `hbbs_public_key` 设置；客户端生成器未填 Key 时默认使用 |
 | 用户登录会话管理（列表/单删/全部下线） | ✅ | ✅ | 控制台用户页「会话」 |
 | 角色权限（admin-roles / control-roles） | ✅ | ✅ 基础 | 管理员角色=控制台 scope 集（12 种，导航自动裁剪）；控制角色=设备组白名单（hbbs 联动执行）；主管理员=全权 |
 | 访问控制开关（hbbs 联动） | ✅ | ✅ | DEPLOYMENT_REQUIRED / DISABLE_NEW_DEVICE / ACCESS_REQUIRE_LOGIN / ONLY_ADMIN_ACCESS_UNASSIGNED / ID_CHANGE_SUPPORT（见下节） |
-| 团队（team） | ✅ | ❌ | — |
+| 团队/组织信息（team） | ✅ | ✅ 基础 | 团队名/联系方式/备注（设置页 + `/admin/api/team-info`，概览显示）；无多租户拆分 |
 | 站点公告 | ✅ | ✅ | `notice` 设置，控制台概览顶部横幅 |
 | 审计日志仅管理员可见（ONLY_ADMIN_ACCESS_LOGS） | ✅ | ✅ | 开启后非管理员/非审计角色调审计列表接口 403 |
 | 禁用「可访问设备」查询（DISABLE_READ_ACCESSIBLE） | ✅ | ✅ | 三个 accessible 接口返回 `Retrieving accessible devices is disabled.`（客户端自动清空列表） |
@@ -87,6 +87,10 @@ pro/
 | 自定义客户端版本管理 | ✅ | ❌ | — |
 | Web 控制台 | ✅ 27 页 | ✅ 12 页 | 概览/设备/用户/角色/设备分组/用户分组/策略/共享地址簿/审计/会话记录/客户端生成/设置（按角色 scope 裁剪导航） |
 
+> 真实客户端联调（2027-01-01 于 VM103）：官方 RustDesk **1.5.5 Linux 客户端** 配置
+> `custom-rendezvous-server/api-server` 指向本栈后：RegisterPk（经 hbbs 联动网关）→ `/api/sysinfo`
+> → `/api/heartbeat` 全链路通过，控制台设备页出现真实设备（在线、主机名、OS、版本）。
+>
 > 客户端契约完整度：`tests/smoke_test.py` 覆盖登录(+2FA)、currentUser、全部地址簿端点、
 > sysinfo、heartbeat(+策略/断开)、audit 全套、可访问面板、deploy/cli、record、settings、
 > OIDC、client-gen 与管理端鉴权，全部通过。
@@ -119,6 +123,11 @@ cargo build --release
 ./target/release/rustdesk-pro --data ./data --port 21114
 # 浏览器打开 http://<host>:21114  →  admin / test1234
 ```
+
+Docker 一键部署见 `deploy/docker-compose.yml`（`docker compose up -d --build`）。国内网络可传
+`--build-arg`：`CARGO_MIRROR=rsproxy.cn`（cargo 稀疏索引镜像）与 `APT_MIRROR=mirrors.tuna.tsinghua.edu.cn`
+（compose 变量同名）。已在 VM103 实测：镜像构建成功、compose 起 hbbs+hbbr+pro 后整套
+`smoke_test.py` 在容器化栈上全部通过（`SMOKE_SMTP_HOST=<宿主机IP>` 让容器内 pro 能连到测试用 SMTP sink）。
 
 环境变量：`PRO_PORT`（默认 21114）、`PRO_HOST`（默认 0.0.0.0）、`PRO_DATA_DIR`（默认 `data/`，
 内含 `pro.db` 与 `records/` 录像目录）。

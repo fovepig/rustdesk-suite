@@ -45,6 +45,8 @@ pub async fn overview(State(pool): State<SqlitePool>, headers: HeaderMap) -> Api
         "records_total": records_total,
         "ab_profiles_total": ab_total,
         "notice": setting(&pool, "notice").await.unwrap_or_default(),
+        "team_name": setting(&pool, "team_name").await.unwrap_or_default(),
+        "team_contact": setting(&pool, "team_contact").await.unwrap_or_default(),
         "server_time": t,
     })))
 }
@@ -990,6 +992,9 @@ pub async fn settings_get(State(pool): State<SqlitePool>, headers: HeaderMap) ->
         "disable_read_accessible": crate::model::setting_bool(&pool, "disable_read_accessible", false).await,
         "hbbs_public_key": setting(&pool, "hbbs_public_key").await.unwrap_or_default(),
         "notice": setting(&pool, "notice").await.unwrap_or_default(),
+        "team_name": setting(&pool, "team_name").await.unwrap_or_default(),
+        "team_contact": setting(&pool, "team_contact").await.unwrap_or_default(),
+        "team_note": setting(&pool, "team_note").await.unwrap_or_default(),
         "relay_rules": crate::model::json_setting(&pool, "relay_rules").await,
         "ldap": ldap,
         "smtp": smtp,
@@ -1005,7 +1010,7 @@ pub async fn settings_put(
     let v = parse_body(&body);
     for key in [
         "site_name", "api_base_url", "max_peer_one_ab", "session_expire_hours", "audit_retention_days",
-        "internal_secret", "hbbs_public_key", "notice",
+        "internal_secret", "hbbs_public_key", "notice", "team_name", "team_contact", "team_note",
     ] {
         if let Some(val) = v.get(key) {
             let s = match val {
@@ -2061,4 +2066,21 @@ pub async fn ab_bin_clear(
     }
     audit_admin(&pool, &admin_user, "ab_bin.clear", json!({"ab": ab})).await;
     Ok(Json(json!({"ok": true})))
+}
+
+
+/// GET /admin/api/team-info — organization/team profile shown in the console.
+pub async fn team_info(State(pool): State<SqlitePool>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    require_scope(&pool, &headers, "").await?;
+    let devices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices").fetch_one(&pool).await?;
+    let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&pool).await?;
+    Ok(Json(json!({
+        "name": setting(&pool, "team_name").await.unwrap_or_default(),
+        "contact": setting(&pool, "team_contact").await.unwrap_or_default(),
+        "note": setting(&pool, "team_note").await.unwrap_or_default(),
+        "site_name": setting(&pool, "site_name").await.unwrap_or_default(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "devices_total": devices,
+        "users_total": users,
+    })))
 }

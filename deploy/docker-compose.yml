@@ -8,6 +8,9 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.server
       target: server
+      args:
+        CARGO_MIRROR: ${CARGO_MIRROR:-}
+        APT_MIRROR: ${APT_MIRROR:-}
     image: rustdesk-suite-server:latest
     command: ["hbbs"]
     restart: unless-stopped
@@ -43,6 +46,9 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.pro
       target: pro
+      args:
+        CARGO_MIRROR: ${CARGO_MIRROR:-}
+        APT_MIRROR: ${APT_MIRROR:-}
     image: rustdesk-suite-pro:latest
     restart: unless-stopped
     environment:

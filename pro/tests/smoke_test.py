@@ -432,7 +432,7 @@ def main():
             self.msgs = []
             self.sock = socket.socket()
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.sock.bind(("127.0.0.1", 0))
+            self.sock.bind(("0.0.0.0", 0))
             self.port = self.sock.getsockname()[1]
             self.sock.listen(5)
             threading.Thread(target=self._loop, daemon=True).start()
@@ -504,7 +504,9 @@ def main():
             pass
         return txt
     sink = SmtpSink()
-    _, _ = req("PUT", "/admin/api/settings", {"smtp": {"host": "127.0.0.1", "port": sink.port, "username": "", "password": "", "from": "noreply@test.local", "encryption": "none"}, "api_base_url": "http://example:21114"}, token=TOKEN)
+    import os as _os
+    smtp_host = _os.environ.get("SMOKE_SMTP_HOST", "127.0.0.1")
+    _, _ = req("PUT", "/admin/api/settings", {"smtp": {"host": smtp_host, "port": sink.port, "username": "", "password": "", "from": "noreply@test.local", "encryption": "none"}, "api_base_url": "http://example:21114"}, token=TOKEN)
     _, stt = req("POST", "/admin/api/smtp/test", {"to": "x@test.local"}, token=TOKEN)
     check("smtp sink receives test mail", stt.get("ok") is True and sink.wait_msg(0) != "", stt)
     _, mu = req("POST", "/admin/api/users", {"name": "mailuser", "password": "mailpass1", "email": "mailuser@test.local"}, token=TOKEN)
@@ -615,6 +617,13 @@ def main():
     check("backup requires auth", code == 401)
     _, sg3 = req("GET", "/admin/api/settings", token=TOKEN)
     check("v0.4 settings exposed", "disable_read_accessible" in sg3, sg3)
+
+    print("== team info")
+    _, _ = req("PUT", "/admin/api/settings", {"team_name": "Acme Ops", "team_contact": "ops@acme.test", "team_note": "n"}, token=TOKEN)
+    _, ti = req("GET", "/admin/api/team-info", token=TOKEN)
+    check("team-info returns profile", ti.get("name") == "Acme Ops" and ti.get("contact") == "ops@acme.test" and ti.get("devices_total", 0) >= 1, ti)
+    _, ov2 = req("GET", "/admin/api/overview", token=TOKEN)
+    check("overview includes team_name", ov2.get("team_name") == "Acme Ops", ov2)
 
     print()
     if FAILS:

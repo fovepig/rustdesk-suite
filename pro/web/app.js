@@ -158,7 +158,7 @@ async function viewDashboard() {
     </div>
     <div class="sec-title">快速开始</div>
     <div class="card">
-      <p class="muted" style="margin-top:0">控制台版本 <b>v${esc(o.version)}</b> · 站点名：${esc(o.site_name || '未设置')}</p>
+      <p class="muted" style="margin-top:0">控制台版本 <b>v${esc(o.version)}</b> · 站点名：${esc(o.site_name || '未设置')}${o.team_name ? ` · 团队：${esc(o.team_name)}` : ''}${o.team_contact ? ` · 联系：${esc(o.team_contact)}` : ''}</p>
       <ol style="margin:0;padding-left:20px;line-height:2">
         <li>客户端「ID/中继服务器」指向 hbbs（21116），Key 填 hbbs 的 <span class="mono">id_ed25519.pub</span>；</li>
         <li>客户端「API 服务器」指向本控制台地址（默认 <span class="mono">http://主机:21114</span>），设备会自动上报系统信息并显示在「设备管理」；</li>
@@ -941,12 +941,17 @@ async function viewSettings() {
     </div>
 
     <div class="card" style="margin-top:16px;max-width:760px">
-      <div class="sec-title" style="margin-top:0">站点公告 / hbbs 公钥 / 中继 Geo 规则</div>
+      <div class="sec-title" style="margin-top:0">站点 / 团队 / hbbs 公钥 / 中继 Geo 规则</div>
+      <div class="form-row2">
+        <div class="form-row"><label>团队/组织名称</label><input type="text" id="st-team" value="${esc(st.team_name || '')}"></div>
+        <div class="form-row"><label>团队联系方式</label><input type="text" id="st-teamc" value="${esc(st.team_contact || '')}"></div>
+      </div>
+      <div class="form-row"><label>团队备注</label><input type="text" id="st-teamn" value="${esc(st.team_note || '')}"></div>
       <div class="form-row"><label>站点公告（显示在控制台概览顶部，留空不显示）</label><textarea id="st-notice" style="min-height:52px">${esc(st.notice || '')}</textarea></div>
       <div class="form-row"><label>hbbs 公钥（id_ed25519.pub 内容；客户端生成器未填 Key 时默认使用）</label><input type="text" id="st-pubkey" value="${esc(st.hbbs_public_key || '')}"></div>
-      <div class="form-row"><label>中继 Geo 规则（JSON 数组：[{"cidr":"10.0.0.0/8","relay":"relay-a.example.com:21117"}]，按客户端 IP 选择中继，首个匹配生效）</label>
-        <textarea id="st-relay" placeholder='[{"cidr":"10.0.0.0/8","relay":"relay-a:21117"}]'>${esc(JSON.stringify(st.relay_rules || [], null, 1))}</textarea></div>
-      <button class="btn primary" id="st2-save">保存站点/中继</button>
+      <div class="form-row"><label>中继 Geo 规则：支持 JSON 数组，或每行一条 <span class="mono">CIDR relay</span>（如 <span class="mono">10.0.0.0/8 relay-a.example.com:21117</span>），按客户端 IP 首个匹配生效</label>
+        <textarea id="st-relay" placeholder='[{"cidr":"10.0.0.0/8","relay":"relay-a:21117"}] 或每行: 10.0.0.0/8 relay-a:21117'>${esc(JSON.stringify(st.relay_rules || [], null, 1))}</textarea></div>
+      <button class="btn primary" id="st2-save">保存站点/团队/中继</button>
     </div>
 
     <div class="card" style="margin-top:16px;max-width:760px">
@@ -1043,8 +1048,23 @@ async function viewSettings() {
     try {
       let rules = [];
       const raw = $('#st-relay').value.trim();
-      if (raw) { rules = JSON.parse(raw); if (!Array.isArray(rules)) throw new Error('中继规则必须是 JSON 数组'); }
-      await api('/admin/api/settings', 'PUT', { notice: $('#st-notice').value, hbbs_public_key: $('#st-pubkey').value.trim(), relay_rules: rules });
+      if (raw) {
+        try {
+          rules = JSON.parse(raw);
+          if (!Array.isArray(rules)) throw new Error('x');
+        } catch (e1) {
+          // CSV fallback: one "cidr relay" pair per line
+          rules = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((l) => {
+            const parts = l.split(/[\s,]+/);
+            return { cidr: parts[0], relay: parts[1] || '' };
+          });
+          if (!rules.every((r) => r.cidr && r.relay)) throw new Error('规则格式不对：需 JSON 数组或每行 "CIDR relay"');
+        }
+      }
+      await api('/admin/api/settings', 'PUT', {
+        notice: $('#st-notice').value, hbbs_public_key: $('#st-pubkey').value.trim(), relay_rules: rules,
+        team_name: $('#st-team').value.trim(), team_contact: $('#st-teamc').value.trim(), team_note: $('#st-teamn').value.trim(),
+      });
       toast('已保存');
     } catch (e) { toast(e.message, true); }
   };
