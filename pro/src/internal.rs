@@ -196,13 +196,34 @@ fn ip_in_cidr(ip: &str, cidr: &str) -> bool {
 /// ([{cidr, relay}], first match wins). Empty relay = no override (hbbs default).
 async fn relay_check(pool: &SqlitePool, v: &Value) -> ApiResult<Json<Value>> {
     let ip = sv(v, "ip");
+    // 1) Explicit CIDR rules (relay_rules) always win.
     let rules = crate::model::json_setting(pool, "relay_rules").await;
     if let Some(arr) = rules.as_array() {
         for r in arr {
             let cidr = r.get("cidr").and_then(|x| x.as_str()).unwrap_or("");
             let relay = r.get("relay").and_then(|x| x.as_str()).unwrap_or("");
             if !cidr.is_empty() && !relay.is_empty() && ip_in_cidr(&ip, cidr) {
-                return Ok(Json(json!({"relay": relay})));
+                return Ok(Json(json!({"relay": relay, "source": "cidr"})));
+            }
+        }
+    }
+    // 2) GeoIP country rules (geo_rules: {"CN": "relay:port", ..., "default": "relay:port"}).
+    let geo = crate::model::json_setting(pool, "geo_rules").await;
+    if let Some(map) = geo.as_object() {
+        if !map.is_empty() {
+            if let Ok(ipaddr) = ip.parse::<std::net::IpAddr>() {
+                if let Some(cc) = crate::geoip::lookup_country(&ipaddr) {
+                    if let Some(r) = map.get(&cc).and_then(|x| x.as_str()) {
+                        if !r.is_empty() {
+                            return Ok(Json(json!({"relay": r, "source": "geo", "country": cc})));
+                        }
+                    }
+                }
+            }
+            if let Some(r) = map.get("default").and_then(|x| x.as_str()) {
+                if !r.is_empty() {
+                    return Ok(Json(json!({"relay": r, "source": "geo-default"})));
+                }
             }
         }
     }

@@ -25,6 +25,7 @@ pro/
 │   ├── api_deploy.rs  /api/devices/deploy /api/devices/cli（API 令牌批量部署/分配）
 │   ├── admin.rs       /admin/api/*（控制台后端：设备/用户/角色/分组/策略/地址簿/审计/记录/设置/OIDC/令牌/客户端生成/邀请）
 │   ├── internal.rs    /api/internal/hbbs/check — 给打过补丁的 hbbs 的访问控制网关（X-Pro-Secret）
+│   ├── geoip.rs       GeoLite2-Country mmdb：下载/校验/缓存/国家查询（media: data/geoip/）
 │   ├── ldap.rs        LDAP 登录（搜索+bind，自动建本地用户）
 │   ├── oidc.rs        OIDC 授权码登录（discovery/JWKS 校验/id_token，设备轮询）
 │   ├── smtp.rs        SMTP 邮件（邀请链接 / 测试）
@@ -74,7 +75,8 @@ pro/
 | 会话录像上传 `/api/record` | ✅ | ✅ | new/part/tail/remove；控制台列表/下载/删除 |
 | 服务器 API 令牌（Tokens） | ✅ | ✅ | 控制台生成 `rdpro_...`、哈希存储 |
 | 自定义客户端生成器 + 版本管理 | ✅ | ✅ 等价实现 | 保存客户端配置（名称/服务器/Key/**preset-\* 预置分配**），每次编辑版本号 +1；一键生成 `RustDesk2.toml` + Win/mac/Linux 配置脚本（代替云构建签名安装包；预置分配在首次 sysinfo 上报时自动绑定用户/分组/地址簿） |
-| 多中继/中继 geo 规则（CIDR→中继） | ✅ | ✅ 基础 | `relay_rules` 设置（JSON 或每行 `CIDR relay` 批量粘贴）；hbbs 打洞/RelayResponse 时按客户端 IP 覆盖中继（IP 规则代替官方 GeoIP 库） |
+| 中继选择：CIDR 规则（`relay_rules`） | ✅ | ✅ | JSON 或每行 `CIDR relay` 批量粘贴；hbbs 打洞/RelayResponse 时按客户端 IP 覆盖中继（最高优先级） |
+| GeoIP 中继（国家/地区→中继） | ✅ | ✅ | GeoLite2-Country mmdb：控制台「更新 GeoIP」从 GitHub（P3TERX/GeoLite.mmdb）自动拉取，支持独立下载代理设置（可选，仅用于该下载），也可上传本地 mmdb；`geo_rules` {"CN":"relay:21117","default":...}；与 CIDR 规则并存且 CIDR 优先 |
 | 服务器公钥展示 / 生成器默认 Key | ✅ | ✅ 基础 | `hbbs_public_key` 设置；客户端生成器未填 Key 时默认使用 |
 | 用户登录会话管理（列表/单删/全部下线） | ✅ | ✅ | 控制台用户页「会话」 |
 | 角色权限（admin-roles / control-roles） | ✅ | ✅ 基础 | 管理员角色=控制台 scope 集（12 种，导航自动裁剪）；控制角色=设备组白名单（hbbs 联动执行）；主管理员=全权 |
@@ -109,7 +111,7 @@ pro/
 | `access_require_login` | PunchHoleRequest：主控设备必须已在 pro 绑定账号，否则拒绝（other_failure 提示） |
 | `only_admin_access_unassigned` | 目标设备未分配用户时，仅主控账号是主管理员才允许连接 |
 | 控制角色 | 主控账号绑定控制角色且 `all_groups=false` 时，仅允许连接自己设备、角色白名单设备组、或用户分组授权的设备组内的设备 |
-| `relay_rules`（geo） | PunchHole/RelayResponse 时按客户端 IP（CIDR 首匹配）把中继替换为规则指定的 relay |
+| `relay_rules`（CIDR）/ `geo_rules`（GeoIP） | PunchHole/RelayResponse 时按客户端 IP 覆盖中继：先 CIDR 规则，未命中再查 GeoIP 库得到国家 ISO 码映射 `geo_rules`（可配 `default`），未命中回退 hbbs 默认 |
 
 审计侧：`only_admin_access_logs` 开启后非管理员账号请求 `/api/audit/*` 列表返回 403。
 

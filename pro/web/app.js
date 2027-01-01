@@ -955,6 +955,21 @@ async function viewSettings() {
     </div>
 
     <div class="card" style="margin-top:16px;max-width:760px">
+      <div class="sec-title" style="margin-top:0">GeoIP 中继（国家/地区 → 中继，独立于上面的 CIDR 规则；CIDR 优先）</div>
+      <div class="muted" id="geo-status" style="font-size:12px;margin-bottom:8px">加载中…</div>
+      <div class="form-row"><label>GeoIP 下载代理（可选，如 <span class="mono">http://代理IP:端口</span>；仅用于从 GitHub 拉取 mmdb，不影响其它请求）</label><input type="text" id="geo-proxy" value="${esc(st.geoip_proxy || '')}" placeholder="http://127.0.0.1:7890（示例）"></div>
+      <div class="form-row"><label>GeoIP 库地址（留空用默认：P3TERX/GeoLite.mmdb 的 GeoLite2-Country.mmdb）</label><input type="text" id="geo-url" value="${esc(st.geoip_url || '')}" placeholder="默认: https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-Country.mmdb"></div>
+      <div class="form-row"><label>国家/地区 → 中继 规则（JSON 对象：{"CN":"relay-cn.example:21117","US":"relay-us.example:21117","default":"relay-def.example:21117"}；未命中且无 default 时回退 hbbs 默认中继）</label>
+        <textarea id="geo-rules" placeholder='{"CN":"relay-cn:21117","default":"relay-def:21117"}'>${esc(JSON.stringify(st.geo_rules || {}, null, 1))}</textarea></div>
+      <div class="toolbar" style="margin-bottom:0">
+        <button class="btn primary" id="geo-save">保存 GeoIP 设置</button>
+        <button class="btn" id="geo-update">更新 GeoIP（从 GitHub 拉取）</button>
+        <input type="file" id="geo-file" accept=".mmdb" style="font-size:12px;max-width:200px">
+        <button class="btn" id="geo-upload">上传 mmdb</button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px;max-width:760px">
       <div class="sec-title" style="margin-top:0">SMTP 邮件（邀请链接 / 测试）</div>
       <div class="form-row2">
         <div class="form-row"><label>SMTP 主机</label><input type="text" id="sm-host" value="${esc(smtp.host || '')}" placeholder="smtp.example.com"></div>
@@ -1066,6 +1081,46 @@ async function viewSettings() {
         team_name: $('#st-team').value.trim(), team_contact: $('#st-teamc').value.trim(), team_note: $('#st-teamn').value.trim(),
       });
       toast('已保存');
+    } catch (e) { toast(e.message, true); }
+  };
+  const refreshGeo = async () => {
+    try {
+      const g = await api('/admin/api/geoip/status');
+      $('#geo-status').textContent = g.present
+        ? `已安装 mmdb · ${fmtSize(g.size)}${g.build_epoch ? ' · 数据版本 ' + new Date(g.build_epoch * 1000).toLocaleDateString() : ''} · 更新于 ${fmtTime(g.modified_at)}`
+        : '未安装 GeoIP 库：点「更新 GeoIP」从 GitHub 下载，或在下方选择本地 mmdb 上传';
+    } catch (e) { $('#geo-status').textContent = 'GeoIP 状态读取失败：' + e.message; }
+  };
+  refreshGeo();
+  $('#geo-save').onclick = async () => {
+    try {
+      let rules = {};
+      const raw = $('#geo-rules').value.trim();
+      if (raw) { rules = JSON.parse(raw); if (typeof rules !== 'object' || Array.isArray(rules)) throw new Error('国家规则必须是 JSON 对象，如 {"CN":"relay:21117"}'); }
+      await api('/admin/api/settings', 'PUT', { geoip_proxy: $('#geo-proxy').value.trim(), geoip_url: $('#geo-url').value.trim(), geo_rules: rules });
+      toast('GeoIP 设置已保存');
+    } catch (e) { toast(e.message, true); }
+  };
+  $('#geo-update').onclick = async () => {
+    const btn = $('#geo-update');
+    btn.disabled = true; btn.textContent = '正在从 GitHub 更新…';
+    try {
+      const r = await api('/admin/api/geoip/update', 'POST', {});
+      toast(`GeoIP 已更新：${fmtSize(r.size)}${r.proxied ? '（经代理）' : ''}`);
+      await refreshGeo();
+    } catch (e) { toast(e.message, true); }
+    btn.disabled = false; btn.textContent = '更新 GeoIP（从 GitHub 拉取）';
+  };
+  $('#geo-upload').onclick = async () => {
+    const f = $('#geo-file').files && $('#geo-file').files[0];
+    if (!f) { toast('先选择 .mmdb 文件', true); return; }
+    try {
+      const buf = await f.arrayBuffer();
+      const res = await fetch('/admin/api/geoip/upload', { method: 'POST', headers: { Authorization: 'Bearer ' + S.token, 'Content-Type': 'application/octet-stream' }, body: buf });
+      const j = await res.json();
+      if (!res.ok) throw new Error(j.error || ('HTTP ' + res.status));
+      toast('GeoIP 库已上传并安装');
+      await refreshGeo();
     } catch (e) { toast(e.message, true); }
   };
   $('#sm-save').onclick = async () => {

@@ -7,6 +7,7 @@ mod api_group;
 mod api_sync;
 mod auth;
 mod db;
+mod geoip;
 mod internal;
 mod ldap;
 mod model;
@@ -156,6 +157,9 @@ fn app(pool: SqlitePool) -> Router {
         .route("/admin/api/custom-clients/{id}/render", post(admin::custom_client_render))
         .route("/admin/api/backup", get(admin::backup))
         .route("/admin/api/team-info", get(admin::team_info))
+        .route("/admin/api/geoip/status", get(admin::geoip_status))
+        .route("/admin/api/geoip/update", post(admin::geoip_update))
+        .route("/admin/api/geoip/upload", post(admin::geoip_upload))
         .fallback(api_not_found)
         .with_state(pool)
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))

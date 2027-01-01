@@ -996,6 +996,9 @@ pub async fn settings_get(State(pool): State<SqlitePool>, headers: HeaderMap) ->
         "team_contact": setting(&pool, "team_contact").await.unwrap_or_default(),
         "team_note": setting(&pool, "team_note").await.unwrap_or_default(),
         "relay_rules": crate::model::json_setting(&pool, "relay_rules").await,
+        "geo_rules": crate::model::json_setting(&pool, "geo_rules").await,
+        "geoip_proxy": setting(&pool, "geoip_proxy").await.unwrap_or_default(),
+        "geoip_url": setting(&pool, "geoip_url").await.unwrap_or_default(),
         "ldap": ldap,
         "smtp": smtp,
     })))
@@ -1011,6 +1014,7 @@ pub async fn settings_put(
     for key in [
         "site_name", "api_base_url", "max_peer_one_ab", "session_expire_hours", "audit_retention_days",
         "internal_secret", "hbbs_public_key", "notice", "team_name", "team_contact", "team_note",
+        "geoip_proxy", "geoip_url",
     ] {
         if let Some(val) = v.get(key) {
             let s = match val {
@@ -1065,6 +1069,23 @@ pub async fn settings_put(
             return Err(ApiError::bad("relay_rules must be an array of {cidr, relay}"));
         }
         set_setting(&pool, "relay_rules", &parsed.to_string()).await?;
+    }
+    if let Some(geo) = v.get("geo_rules") {
+        let parsed = match geo {
+            Value::Null => json!({}),
+            Value::String(s) => {
+                if s.trim().is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                }
+            }
+            other => other.clone(),
+        };
+        if !parsed.is_object() {
+            return Err(ApiError::bad("geo_rules must be an object {\"CN\": \"relay:port\", \"default\": ...}"));
+        }
+        set_setting(&pool, "geo_rules", &parsed.to_string()).await?;
     }
     audit_admin(&pool, &admin_user, "settings.update", json!({"keys": v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default()})).await;
     Ok(Json(json!({"ok": true})))
@@ -2083,4 +2104,44 @@ pub async fn team_info(State(pool): State<SqlitePool>, headers: HeaderMap) -> Ap
         "devices_total": devices,
         "users_total": users,
     })))
+}
+
+
+// ---------------------------------------------------------------------------
+// GeoIP (GeoLite2-Country mmdb): status / download-update / manual upload
+// ---------------------------------------------------------------------------
+
+/// GET /admin/api/geoip/status
+pub async fn geoip_status(State(pool): State<SqlitePool>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    require_scope(&pool, &headers, "settings").await?;
+    let mut v = crate::geoip::status_json();
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("proxy".into(), json!(setting(&pool, "geoip_proxy").await.unwrap_or_default()));
+        obj.insert("url".into(), json!(crate::geoip::effective_url(&pool).await));
+        obj.insert("default_url".into(), json!(crate::geoip::DEFAULT_GEOIP_URL));
+    }
+    Ok(Json(v))
+}
+
+/// POST /admin/api/geoip/update — download the mmdb from GitHub (proxy honoured) and install it.
+pub async fn geoip_update(State(pool): State<SqlitePool>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let admin_user = require_scope(&pool, &headers, "settings").await?;
+    let out = crate::geoip::download(&pool).await?;
+    audit_admin(&pool, &admin_user, "geoip.update", json!({"size": out.get("size"), "proxied": out.get("proxied")})).await;
+    Ok(Json(out))
+}
+
+/// POST /admin/api/geoip/upload — install a manually supplied GeoLite2-Country.mmdb (raw body).
+pub async fn geoip_upload(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<Value>> {
+    let admin_user = require_scope(&pool, &headers, "settings").await?;
+    let (size, build_epoch) = crate::geoip::save_bytes(&body)?;
+    audit_admin(&pool, &admin_user, "geoip.upload", json!({"size": size})).await;
+    let mut out = crate::geoip::status_json();
+    out["ok"] = json!(true);
+    out["build_epoch"] = json!(build_epoch);
+    Ok(Json(out))
 }

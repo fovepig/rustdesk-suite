@@ -625,6 +625,42 @@ def main():
     _, ov2 = req("GET", "/admin/api/overview", token=TOKEN)
     check("overview includes team_name", ov2.get("team_name") == "Acme Ops", ov2)
 
+    print("== geo rules (no db) / cidr precedence / geoip status")
+    _, _ = req("PUT", "/admin/api/settings", {"geo_rules": {"CN": "relay-cn.example:21117", "default": "relay-def.example:21117"}}, token=TOKEN)
+    _, rl = req("POST", "/api/internal/hbbs/check", {"op": "relay", "ip": "8.8.8.8"})
+    check("geo rules default fallback without db", rl.get("relay") == "relay-def.example:21117" and rl.get("source") == "geo-default", rl)
+    _, _ = req("PUT", "/admin/api/settings", {"relay_rules": [{"cidr": "8.8.8.0/24", "relay": "cidr-wins:21117"}]}, token=TOKEN)
+    _, rl = req("POST", "/api/internal/hbbs/check", {"op": "relay", "ip": "8.8.8.8"})
+    check("cidr rules take precedence over geo rules", rl.get("relay") == "cidr-wins:21117" and rl.get("source") == "cidr", rl)
+    _, _ = req("PUT", "/admin/api/settings", {"relay_rules": [], "geo_rules": {}}, token=TOKEN)
+    _, rl = req("POST", "/api/internal/hbbs/check", {"op": "relay", "ip": "8.8.8.8"})
+    check("no rules -> empty", rl.get("relay") == "", rl)
+    _, gs = req("GET", "/admin/api/geoip/status", token=TOKEN)
+    check("geoip status shape", "present" in gs and "url" in gs and "proxy" in gs and "default_url" in gs, gs)
+    _, sg4 = req("GET", "/admin/api/settings", token=TOKEN)
+    check("v0.6 settings exposed", "geoip_proxy" in sg4 and "geo_rules" in sg4 and "geoip_url" in sg4, sg4)
+    code, _ = req("POST", "/admin/api/geoip/update", {}, token=bob_tok, expect=403)
+    check("geoip update requires settings scope", code == 403)
+
+    if _os.environ.get("SMOKE_TEST_GEOIP") == "1":
+        print("== geoip live update (env-gated, proxy from SMOKE_GEOIP_PROXY)")
+        proxy = _os.environ.get("SMOKE_GEOIP_PROXY", "")
+        if proxy:
+            _, _ = req("PUT", "/admin/api/settings", {"geoip_proxy": proxy}, token=TOKEN)
+        _, gu = req("POST", "/admin/api/geoip/update", {}, token=TOKEN)
+        check("geoip update ok", gu.get("ok") is True and gu.get("size", 0) > 100000, gu)
+        check("geoip update does not echo proxy", "proxy" not in gu, gu)
+        _, gs = req("GET", "/admin/api/geoip/status", token=TOKEN)
+        check("geoip present after update", gs.get("present") is True and gs.get("size", 0) > 100000, gs)
+        _, _ = req("PUT", "/admin/api/settings", {"geo_rules": {"CN": "relay-cn.example:21117", "US": "relay-us.example:21117", "default": "relay-def.example:21117"}}, token=TOKEN)
+        _, rl = req("POST", "/api/internal/hbbs/check", {"op": "relay", "ip": "223.5.5.5"})
+        check("geo lookup CN -> relay-cn", rl.get("relay") == "relay-cn.example:21117" and rl.get("source") == "geo" and rl.get("country") == "CN", rl)
+        _, rl = req("POST", "/api/internal/hbbs/check", {"op": "relay", "ip": "8.8.8.8"})
+        check("geo lookup US -> relay-us", rl.get("relay") == "relay-us.example:21117" and rl.get("source") == "geo", rl)
+        _, _ = req("PUT", "/admin/api/settings", {"geo_rules": {}}, token=TOKEN)
+        if proxy:
+            _, _ = req("PUT", "/admin/api/settings", {"geoip_proxy": ""}, token=TOKEN)
+
     print()
     if FAILS:
         print(f"FAILED: {len(FAILS)} checks")
