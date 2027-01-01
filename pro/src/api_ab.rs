@@ -76,6 +76,8 @@ fn peer_json(r: &SqliteRow, personal: bool) -> Result<Value, sqlx::Error> {
         "id": r.try_get::<String, _>("id")?,
         "username": r.try_get::<String, _>("username")?,
         "hostname": r.try_get::<String, _>("hostname")?,
+        "device_name": r.try_get::<String, _>("hostname")?,
+        "device_username": r.try_get::<String, _>("username")?,
         "platform": r.try_get::<String, _>("platform")?,
         "alias": r.try_get::<String, _>("alias")?,
         "tags": tags,
@@ -215,21 +217,44 @@ pub async fn ab_peers(
     let ab = q.get("ab").cloned().unwrap_or_default();
     let (personal, _rule) = resolve_ab(&pool, &user, &ab).await?;
     let (_current, page_size, offset) = page_bounds(&q);
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ab_peers WHERE ab_guid = ?")
+    let rows = sqlx::query("SELECT * FROM ab_peers WHERE ab_guid = ? ORDER BY id")
         .bind(&ab)
-        .fetch_one(&pool)
-        .await?;
-    let rows = sqlx::query("SELECT * FROM ab_peers WHERE ab_guid = ? ORDER BY id LIMIT ? OFFSET ?")
-        .bind(&ab)
-        .bind(page_size)
-        .bind(offset)
         .fetch_all(&pool)
         .await?;
     let mut data = Vec::new();
     for r in rows {
         data.push(peer_json(&r, personal)?);
     }
-    Ok(Json(json!({ "total": total, "data": data })))
+    // fuzzy filters used by the official console AB table
+    let needle_of = |key: &str| -> Option<String> {
+        q.get(key)
+            .map(|v| v.trim().trim_matches('%').to_ascii_lowercase())
+            .filter(|v| !v.is_empty() && v != "-")
+    };
+    for (qkey, field) in [
+        ("id", "id"),
+        ("device_name", "device_name"),
+        ("device_username", "device_username"),
+        ("alias", "alias"),
+        ("note", "note"),
+    ] {
+        if let Some(needle) = needle_of(qkey) {
+            data.retain(|it| {
+                it.get(field)
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+            });
+        }
+    }
+    let total = data.len() as i64;
+    let page: Vec<Value> = data
+        .into_iter()
+        .skip(offset.max(0) as usize)
+        .take(page_size as usize)
+        .collect();
+    Ok(Json(json!({ "total": total, "data": page })))
 }
 
 pub async fn ab_tags(
@@ -280,8 +305,37 @@ pub async fn ab_peer_add(
     if exists.is_some() {
         return Err(ApiError::bad("Peer already exists"));
     }
+    // Fill device info from the payload, falling back to the registered device row
+    // (the official console's "import from device list" only sends the id).
+    let mut uname = sv(&v, "username");
+    let mut host = sv(&v, "hostname");
+    let mut platform = sv(&v, "platform");
+    if uname.is_empty() && host.is_empty() {
+        if let Some(d) = crate::model::device_by_id(&pool, &id).await.ok().flatten() {
+            uname = d.username.clone();
+            host = d.hostname.clone();
+            if platform.is_empty() {
+                let os = d.os.to_ascii_lowercase();
+                platform = if os.contains("windows") {
+                    "Windows".into()
+                } else if os.contains("mac") || os.contains("darwin") {
+                    "Mac OS".into()
+                } else if os.contains("android") {
+                    "Android".into()
+                } else if os.contains("ios") {
+                    "iOS".into()
+                } else if os.contains("linux") {
+                    "Linux".into()
+                } else {
+                    String::new()
+                };
+            }
+        }
+    }
     sqlx::query(
-        "INSERT INTO ab_peers (ab_guid, id, hash, password, alias, note, tags, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO ab_peers (ab_guid, id, hash, password, alias, note, username, hostname, platform, tags, \
+         force_always_relay, rdp_port, rdp_username, login_name, device_group_name, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&guid)
     .bind(&id)
@@ -289,7 +343,18 @@ pub async fn ab_peer_add(
     .bind(sv(&v, "password"))
     .bind(sv(&v, "alias"))
     .bind(sv(&v, "note"))
+    .bind(&uname)
+    .bind(&host)
+    .bind(&platform)
     .bind(tags_field(&v))
+    .bind({
+        let x = sv(&v, "forceAlwaysRelay");
+        if x.is_empty() { "false".to_string() } else { x }
+    })
+    .bind(sv(&v, "rdpPort"))
+    .bind(sv(&v, "rdpUsername"))
+    .bind(sv(&v, "loginName"))
+    .bind(sv(&v, "device_group_name"))
     .bind(now())
     .execute(&pool)
     .await?;

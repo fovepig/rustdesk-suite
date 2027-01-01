@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | [`client/`](client/) | RustDesk 桌面/移动客户端（Rust 核心 + Flutter UI + scrap 采集/编解码） | [rustdesk/rustdesk](https://github.com/rustdesk/rustdesk) | v1.5.5, 2026-12-31 (087d754) |
 | [`server/`](server/) | 开源服务端：hbbs（ID/信令）、hbbr（中继）、rustdesk-utils | [rustdesk/rustdesk-server](https://github.com/rustdesk/rustdesk-server) | v1.1.17, 2026-12-29 (27dc6db) |
-| [`pro/`](pro/) | **自研 Pro 控制面**：REST API(21114) + Web 控制台 + 地址簿/用户/分组/审计/OIDC/LDAP/客户端生成 | 本项目原创（AGPL-3.0） | v0.1.0 |
+| [`pro/`](pro/) | **自研 Pro 控制面**：REST API(21114) + Web 控制台 + 官方 WebUI 兼容层 + 地址簿/用户/分组/审计/OIDC/LDAP/客户端生成 | 本项目原创（AGPL-3.0） | v0.9.0 |
 | `deploy/` | Dockerfile + docker-compose 一键部署（hbbs + hbbr + pro） | 本项目 | — |
 | `scripts/` | 上游同步脚本、构建脚本 | 本项目 | — |
 
@@ -25,6 +25,9 @@
   - 审计日志：API 审计 + 客户端上报的连接/文件传输审计、会话录像上传
   - OIDC 单点登录（授权码 + 设备轮询）、LDAP 登录
   - Web 控制台（21114 端口）：设备/用户/分组/地址簿/审计/设置/客户端部署
+  - **官方 WebUI 兼容层**（v0.9）：把官方 1.8.8 控制台静态资源（官方发布包 `amd64/static/*`）
+    拷进 `<data>/webui/` 即可**原样**运行官方 UmiJS 控制台——`/api/*` 官方控制面协议由自研
+    兼容层提供（约 110 条路由），`/` 自动跳官方 UI，内置控制台保留在 `/console`
   - 自定义客户端生成：生成带预置服务器配置的安装包（导入配置 / 静默安装脚本）
   - 开放 API token（脚本化管理）
 
@@ -40,6 +43,8 @@ cd ../client && cargo build --release       # rustdesk 核心（Flutter 打包�
 cd deploy && docker compose up -d
 #   hbbs 21115-21116(tcp/udp),21118  hbbr 21117,21119  pro(API+控制台) 21114
 #   首次打开 http://<server>:21114  默认 admin / test1234
+#   （可选）官方 WebUI：把官方 rustdesk-server-linux-amd64.tar.gz 的 amd64/static/* 解到
+#   pro 的 <data>/webui/，/ 即变成官方控制台；内置控制台仍在 /console
 ```
 
 客户端配置：ID 服务器=`<host>`，中继=`<host>`，Key=`hbbs 的 id_ed25519.pub`，
@@ -71,7 +76,8 @@ API 服务器（控制面）=`http://<host>:21114`（HTTPS 反代时填 https �
 设备/设备组/用户分组/策略、心跳下发策略与远程断开、审计三件套+活动会话+控制台审计+仅管理员可见+保留清理、
 部署/分配 API、用户会话管理、录像、API 令牌、客户端生成器（hbbs 公钥默认）、SMTP+邀请设密链接、
 角色权限（管理员 scope 角色 / 控制角色 / 用户分组设备组授权）、geo 中继规则、站点公告、禁用可访问设备查询、
-自定义客户端版本管理（preset-* 预置分配）、数据库备份、Web 控制台（12 页）。
+自定义客户端版本管理（preset-* 预置分配）、数据库备份、Web 控制台（12 页）、
+官方 WebUI 兼容层（v0.9：托管官方 1.8.8 控制台静态包 + 官方 `/api/*` 协议，`/console` 为内置控制台）。
 `server/` 的 hbbs 另有可选联动补丁（`PRO_API_URL`）：DEPLOYMENT_REQUIRED / DISABLE_NEW_DEVICE /
 ACCESS_REQUIRE_LOGIN / ONLY_ADMIN_ACCESS_UNASSIGNED / ID_CHANGE_SUPPORT / 控制角色与用户分组授权 /
 geo 中继选择在 hbbs 侧生效。

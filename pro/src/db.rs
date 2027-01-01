@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS strategies (
   name TEXT NOT NULL UNIQUE,
   config_options TEXT NOT NULL DEFAULT '{}',
   extra TEXT NOT NULL DEFAULT '{}',
+  enabled INTEGER NOT NULL DEFAULT 1,
   updated_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS ab_personal (
@@ -270,7 +271,14 @@ pub async fn init(path: &str) -> anyhow::Result<SqlitePool> {
         ] {
             let _ = sqlx::raw_sql(stmt).execute(&pool).await;
         }
-        let _ = sqlx::raw_sql("PRAGMA user_version = 1").execute(&pool).await;
+    }
+    if schema_version < 2 {
+        let _ = sqlx::raw_sql("ALTER TABLE strategies ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+            .execute(&pool)
+            .await;
+    }
+    if schema_version < 2 {
+        let _ = sqlx::raw_sql("PRAGMA user_version = 2").execute(&pool).await;
     }
     // Seed default admin account on first run: admin / test1234 (same as official Pro first login).
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")

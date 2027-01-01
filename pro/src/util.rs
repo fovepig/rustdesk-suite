@@ -19,6 +19,17 @@ pub fn records_dir() -> &'static std::path::PathBuf {
     RECORDS_DIR.get_or_init(|| std::path::PathBuf::from("data/records"))
 }
 
+static WEBUI_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_webui_dir(p: std::path::PathBuf) {
+    let _ = WEBUI_DIR.set(p);
+}
+
+/// Directory holding the official WebUI static bundle (index.html, umi.*.js, chunks...).
+pub fn webui_dir() -> &'static std::path::PathBuf {
+    WEBUI_DIR.get_or_init(|| std::path::PathBuf::from("data/webui"))
+}
+
 pub fn rand_token(nbytes: usize) -> String {
     let mut b = vec![0u8; nbytes];
     rand::thread_rng().fill_bytes(&mut b);

@@ -7,6 +7,7 @@ mod api_group;
 mod api_sync;
 mod auth;
 mod clientip;
+mod compat;
 mod db;
 mod geoip;
 mod internal;
@@ -44,12 +45,28 @@ async fn style_css() -> Response {
 async fn api_not_found() -> Response {
     (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response()
 }
+/// `/`: the official WebUI when its bundle is installed in data/webui (redirect to
+/// /static/index.html), otherwise the built-in console.
+async fn root() -> Response {
+    if compat::webui_present() {
+        (StatusCode::SEE_OTHER, [(header::LOCATION, "/static/index.html")]).into_response()
+    } else {
+        index().await
+    }
+}
+async fn favicon() -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
 
 fn app(pool: SqlitePool) -> Router {
     let router = Router::new()
-        // ---- static web console ----
-        .route("/", get(index))
+        // ---- static web console / official WebUI hosting ----
+        .route("/", get(root))
+        .route("/console", get(index))
         .route("/invite", get(index))
+        .route("/static/{*path}", get(compat::static_asset))
+        .route("/favicon.ico", get(favicon))
+        .route("/avatar/{name}", get(compat::avatar_get))
         .route("/assets/app.js", get(app_js))
         .route("/assets/style.css", get(style_css))
         // ---- internal gateway for the patched hbbs (X-Pro-Secret) ----
@@ -70,13 +87,13 @@ fn app(pool: SqlitePool) -> Router {
         .route("/api/devices/deploy", post(api_deploy::deploy))
         .route("/api/devices/cli", post(api_deploy::cli))
         // ---- address book (multi) ----
-        .route("/api/ab/personal", post(api_ab::ab_personal))
+        .route("/api/ab/personal", get(api_ab::ab_personal).post(api_ab::ab_personal))
         .route("/api/ab/settings", post(api_ab::ab_settings))
-        .route("/api/ab/shared/profiles", post(api_ab::ab_shared_profiles))
+        .route("/api/ab/shared/profiles", get(api_ab::ab_shared_profiles).post(api_ab::ab_shared_profiles))
         .route("/api/ab/shared-profiles", post(api_ab::ab_shared_profiles))
         .route("/api/ab/shared_profiles", post(api_ab::ab_shared_profiles))
-        .route("/api/ab/peers", post(api_ab::ab_peers))
-        .route("/api/ab/tags/{guid}", post(api_ab::ab_tags))
+        .route("/api/ab/peers", get(api_ab::ab_peers).post(api_ab::ab_peers))
+        .route("/api/ab/tags/{guid}", get(api_ab::ab_tags).post(api_ab::ab_tags))
         .route("/api/ab/peer/add/{guid}", post(api_ab::ab_peer_add))
         .route("/api/ab/peer/update/{guid}", put(api_ab::ab_peer_update))
         .route("/api/ab/peer/{guid}", delete(api_ab::ab_peer_delete))
@@ -104,6 +121,102 @@ fn app(pool: SqlitePool) -> Router {
         .route("/api/audit/conn/active", get(api_audit::audit_conn_active))
         .route("/api/audit/{typ}", get(api_audit::audit_list))
         .route("/api/audit", put(api_audit::audit_update_note))
+        // ---- official WebUI compatibility layer (RustDesk Server Pro console API) ----
+        .route("/api/initialState", post(compat::initial_state))
+        .route("/api/cfg", get(compat::cfg))
+        .route("/api/user/info", get(compat::user_info))
+        .route("/api/used_count", get(compat::used_count))
+        .route("/api/names", get(compat::names))
+        .route("/api/session/exp_time", get(compat::session_exp_get).put(compat::session_exp_put))
+        .route("/api/id-change-support", get(compat::id_change_get).put(compat::id_change_put))
+        .route("/api/check/read", get(compat::check_read))
+        .route("/api/notices", get(compat::notices))
+        .route("/api/audits/conn", get(compat::audits_conn))
+        .route("/api/audits/file", get(compat::audits_file))
+        .route("/api/audits/alarm", get(compat::audits_alarm))
+        .route("/api/audits/console", get(compat::audits_console))
+        .route("/api/audit/disconnect", post(compat::audit_disconnect))
+        .route("/api/user-list", get(compat::user_list))
+        .route("/api/user", post(compat::user_create).put(compat::user_update))
+        .route("/api/user/{id}", delete(compat::user_delete))
+        .route("/api/enable-users", put(compat::enable_users))
+        .route("/api/user/note", put(compat::users_note))
+        .route("/api/user/sessions", get(compat::user_sessions))
+        .route("/api/user/delete-session", put(compat::user_delete_session))
+        .route("/api/user/force-logout", post(compat::user_force_logout))
+        .route("/api/user/avatar", post(compat::user_avatar_upload).delete(compat::user_avatar_delete))
+        .route("/api/user/disable_login_verification", put(compat::disable_login_verification))
+        .route("/api/user/verification-code", post(compat::user_verification_code))
+        .route("/api/user/update-verify", post(compat::user_update_verify))
+        .route("/api/verify/user", post(compat::verify_user))
+        .route("/api/verify/update", post(compat::verify_update))
+        .route("/api/user/unsubscribe-email", put(compat::user_unsubscribe_email))
+        .route("/api/user/reset-password", put(compat::user_reset_password))
+        .route("/api/user/tfa/totp/enable", post(compat::tfa_enable))
+        .route("/api/user/tfa/totp/verify", post(compat::tfa_verify))
+        .route("/api/user/tfa/totp/verify-user", post(compat::tfa_verify_user))
+        .route("/api/user/tfa/totp/backup-codes", get(compat::tfa_backup_codes))
+        .route("/api/user/tfa/totp/disable", put(compat::tfa_disable))
+        .route("/api/user/tfa/totp/enforce", put(compat::tfa_enforce))
+        .route("/api/tokens", get(compat::tokens_list).post(compat::tokens_create))
+        .route("/api/tokens/{id}", delete(compat::tokens_delete))
+        .route("/api/groups", get(compat::groups_list))
+        .route("/api/group", post(compat::group_create).put(compat::group_update))
+        .route("/api/delete-groups", put(compat::delete_groups))
+        .route("/api/user-groups/{guid}", get(compat::user_group_get).post(compat::user_group_add))
+        .route("/api/device-groups/{guid}", get(compat::device_group_get).post(compat::device_group_add))
+        .route("/api/device-groups/{guid}/devices", delete(compat::device_group_remove))
+        .route("/api/peer", put(compat::peer_update))
+        .route("/api/enable-peers", put(compat::enable_peers))
+        .route("/api/devices", delete(compat::devices_delete_batch))
+        .route("/api/devices/note", put(compat::devices_note))
+        .route("/api/devices/{guid}", delete(compat::device_delete_one))
+        .route("/api/strategies", get(compat::strategies_list))
+        .route("/api/strategies/assign", post(compat::strategies_assign))
+        .route("/api/strategy", get(compat::strategy_get).put(compat::strategy_update))
+        .route("/api/strategy/status", put(compat::strategy_status))
+        .route("/api/strategy/op", put(compat::strategy_op))
+        .route("/api/strategy/options", get(compat::strategy_options))
+        .route("/api/admin-roles", get(compat::admin_roles_list).post(compat::admin_role_create).delete(compat::admin_role_delete_root))
+        .route("/api/admin-roles/{guid}", get(compat::admin_role_get).put(compat::admin_role_update).delete(compat::admin_role_delete_path))
+        .route("/api/admin-roles/{guid}/users", post(compat::admin_role_users_add).delete(compat::admin_role_users_remove))
+        .route("/api/control-roles", get(compat::control_roles_list).post(compat::control_role_create).delete(compat::control_role_delete_root))
+        .route("/api/control-roles/enable", put(compat::control_role_enable))
+        .route("/api/control-roles/users", delete(compat::control_role_users_remove_root))
+        .route("/api/control-roles/{guid}", get(compat::control_role_get).put(compat::control_role_update).delete(compat::control_role_delete_path))
+        .route("/api/control-roles/{guid}/users", post(compat::control_role_users_add).delete(compat::control_role_users_remove))
+        .route("/api/settings", put(compat::settings_put))
+        .route("/api/team/info", get(compat::team_info_get).put(compat::team_info_put))
+        .route("/api/smtp/validate", post(compat::smtp_validate))
+        .route("/api/keypair", get(compat::keypair_get).post(compat::keypair_reset).put(compat::keypair_put))
+        .route("/api/geo", get(compat::geo_list).put(compat::geo_put).delete(compat::geo_delete))
+        .route("/api/geofile", get(compat::geofile_get))
+        .route("/api/execute", post(compat::execute))
+        .route("/api/oidc/settings", get(compat::oidc_settings_get).put(compat::oidc_settings_put))
+        .route("/api/oidc/settings/reorder", post(compat::oidc_settings_reorder))
+        .route("/api/oidc/settings/{name}", delete(compat::oidc_settings_delete))
+        .route("/api/oidc/login-options", get(compat::oidc_login_options))
+        .route("/api/oidc/link", post(compat::oidc_link))
+        .route("/api/invite", post(compat::invite))
+        .route("/api/reinvite", post(compat::reinvite))
+        .route("/api/ab/rules", get(compat::ab_rules_list).delete(compat::ab_rules_delete))
+        .route("/api/ab/rule", post(compat::ab_rule_add).patch(compat::ab_rule_update))
+        .route("/api/ab/password", put(compat::ab_peers_password))
+        .route("/api/ab/peers/note", put(compat::ab_peers_note))
+        .route("/api/ab/peers/tag", put(compat::ab_peers_tag))
+        .route("/api/ab/peer/guid/{ab}", delete(compat::ab_peers_delete_by_guid))
+        .route("/api/ab/bin/restore/{ab}", put(compat::ab_bin_restore_compat))
+        .route("/api/ab/bin/empty/{ab}", delete(compat::ab_bin_empty_compat))
+        .route("/api/ab/bin/guid/{ab}", delete(compat::ab_bin_delete_compat))
+        .route("/api/ab/bin/{ab}", delete(compat::ab_bin_delete_compat))
+        .route("/api/ab/shared/add", post(compat::ab_shared_add))
+        .route("/api/ab/shared/update/profile", put(compat::ab_shared_update))
+        .route("/api/ab/shared/profile/{ab}", get(compat::ab_shared_profile_get))
+        .route("/api/ab/shared", delete(compat::ab_shared_delete))
+        .route("/api/custom-clients", get(compat::custom_clients_list).post(compat::custom_client_create))
+        .route("/api/custom-clients/version", get(compat::custom_clients_version))
+        .route("/api/custom-clients/{guid}", get(compat::custom_client_get).patch(compat::custom_client_update).delete(compat::custom_client_delete))
+        .route("/api/custom-clients/{guid}/{action}", post(compat::custom_client_action))
         // ---- misc ----
         .route("/api/version", get(api_auth::version))
         .route("/api/health", get(api_auth::health))
@@ -220,6 +333,7 @@ async fn main() -> anyhow::Result<()> {
     let records_dir = data_dir.join("records");
     std::fs::create_dir_all(&records_dir)?;
     util::set_records_dir(records_dir);
+    util::set_webui_dir(data_dir.join("webui"));
     let db_path = data_dir.join("pro.db");
     let pool = db::init(db_path.to_str().unwrap_or("data/pro.db")).await?;
     // Housekeeping task: audit retention (AUDIT_RETENTION_DAYS) + stale ephemeral rows.

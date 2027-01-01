@@ -24,6 +24,7 @@ pro/
 │   ├── api_group.rs   /api/users /api/peers /api/device-group/accessible（"可访问设备"面板）
 │   ├── api_deploy.rs  /api/devices/deploy /api/devices/cli（API 令牌批量部署/分配）
 │   ├── admin.rs       /admin/api/*（控制台后端：设备/用户/角色/分组/策略/地址簿/审计/记录/设置/OIDC/令牌/客户端生成/邀请）
+│   ├── compat.rs      官方 WebUI 兼容层：/static/* 托管 data/webui + 官方控制台 /api/* 协议（initialState/user-list/groups/strategies/roles/ab/settings/...）
 │   ├── internal.rs    /api/internal/hbbs/check — 给打过补丁的 hbbs 的访问控制网关（X-Pro-Secret）
 │   ├── geoip.rs       GeoLite2-Country mmdb：下载/校验/缓存/国家查询（media: data/geoip/）
 │   ├── ldap.rs        LDAP 登录（搜索+bind，自动建本地用户）
@@ -91,7 +92,7 @@ pro/
 | 禁用「可访问设备」查询（DISABLE_READ_ACCESSIBLE） | ✅ | ✅ | 三个 accessible 接口返回 `Retrieving accessible devices is disabled.`（客户端自动清空列表） |
 | 数据库备份 | ✅（文件级） | ✅ | 设置页「下载 pro.db 备份」：VACUUM INTO 一致性快照 |
 | 自定义客户端版本管理 | ✅ | ❌ | — |
-| Web 控制台 | ✅ 27 页 | ✅ 12 页 | 概览/设备/用户/角色/设备分组/用户分组/策略/共享地址簿/审计/会话记录/客户端生成/设置（按角色 scope 裁剪导航） |
+| Web 控制台 | ✅ 27 页 | ✅ 12 页 + 官方 WebUI | 可原样托管官方 1.8.8 控制台（`data/webui/`，见下节「官方 WebUI 兼容层」）；内置控制台固定保留在 `/console`（概览/设备/用户/角色/设备分组/用户分组/策略/共享地址簿/审计/会话记录/客户端生成/设置） |
 
 > 真实客户端联调（2027-01-01 于 VM103）：官方 RustDesk **1.5.5 Linux 客户端** 配置
 > `custom-rendezvous-server/api-server` 指向本栈后：RegisterPk（经 hbbs 联动网关）→ `/api/sysinfo`
@@ -113,6 +114,44 @@ pro/
 > 客户端契约完整度：`tests/smoke_test.py` 覆盖登录(+2FA)、currentUser、全部地址簿端点、
 > sysinfo、heartbeat(+策略/断开)、audit 全套、可访问面板、deploy/cli、record、settings、
 > OIDC、client-gen 与管理端鉴权，全部通过。
+
+## 官方 WebUI 兼容层（v0.9）
+
+把官方 RustDesk Server Pro 1.8.8 的 UmiJS Web 控制台**原样**跑在本服务上：官方静态资源闭源、
+不进本仓库，部署时从官方发布包拷入 `<data>/webui/` 即可，其余全部由内置兼容层处理。
+
+```bash
+# 从官方 rustdesk-server-linux-amd64.tar.gz 里取出控制台静态资源（amd64/static/*）
+mkdir -p data/webui
+tar xzf rustdesk-server-linux-amd64.tar.gz --strip-components=2 -C data/webui amd64/static
+./rustdesk-pro --data ./data --port 21114
+# 打开 http://<host>:21114/  → 303 → /static/index.html （官方控制台）
+```
+
+- `GET /`：`<data>/webui/index.html` 存在 → 303 到 `/static/index.html`；否则回退内置控制台。
+  **内置控制台固定保留在 `/console`**（`/invite` 设密页不变）。
+- `GET /static/{*path}`：从 `<data>/webui/` 出文件（`..` 防护、常见 MIME）；`/avatar/{name}` 头像直出。
+- 官方控制台协议由 `src/compat.rs` 提供（`/api/initialState`、`/api/user-list`、`/api/groups`、
+  `/api/peers`、`/api/strategies`、`/api/admin-roles`、`/api/control-roles`、`/api/settings`、
+  `/api/ab/*`、`/api/audits/*`、`/api/oidc/*`、`/api/tokens`、`/api/custom-clients` 等约 110 条路由）；
+  登录/登出沿用 `/api/login`、`/api/logout`、`/api/currentUser`（同一 Bearer 契约）。
+- 映射要点：
+  - 数字 id 以字符串 guid 暴露；**用户组 guid = 1e9 + id**（`/api/delete-groups` 是纯 guid 数组，
+    用它和设备组 id 区分，避免两表 id 冲突误删）。
+  - 官方 `GroupType`：**0 = 用户组，1 = 设备组**；`admin_roles` 表单数组 ↔ `users.admin_role_id`
+    （单角色，取首个）；`grp` = 用户分组名。
+  - 设备行 `strategy_name` 为官方三段式 `"设备 / 用户 / 设备组"`（`-` 未设，整体 `-` = 默认策略），
+    `strategy` = 生效策略 guid；`GET /api/strategies` 会自动补内置 `Default` 策略行。
+  - 官方 settings 19 键：原值存 `off:{KEY}` 供 initialState 回显，同时映射内部设置
+    （only_admin_access_logs、disable_new_device、deployment_required、access_require_login、
+    session_expire_hours、audit_retention_days、site_name、relay_servers_list…）。
+  - 许可（LICENSE）：与官方未授权服务器一致显示 "License is not set" 横幅/弹窗；
+    **提交任意非空字符串即视为已授权 "Basic"**（无签名校验，仅控制台展示用）。
+  - 官方 admin 角色 `permissions` 为 `module<<8|level` 数组，原样存取并换算成本控制台 scope
+    （users/devices/groups/audits/strategies/clientgen/roles）；control 角色 `info:{proto:[..]}`
+    原样回显、`status` 0/1 可启停。
+- 局限：审计 CSV 导出、告警/审计部分列、自定义客户端真实打包（官方为云端签名构建）、
+  OIDC 设置高级字段（部分透传）、地址簿跨组访问规则（近似处理）等仍为简化实现。
 
 ## hbbs 联动（访问控制强制开关）
 
@@ -142,6 +181,7 @@ pro/
 cargo build --release
 ./target/release/rustdesk-pro --data ./data --port 21114
 # 浏览器打开 http://<host>:21114  →  admin / test1234
+# 若 <data>/webui/ 放入了官方控制台静态资源，/ 自动跳官方 WebUI；内置控制台始终在 /console
 ```
 
 Docker 一键部署见 `deploy/docker-compose.yml`（`docker compose up -d --build`）。国内网络可传
@@ -150,7 +190,7 @@ Docker 一键部署见 `deploy/docker-compose.yml`（`docker compose up -d --bui
 `smoke_test.py` 在容器化栈上全部通过（`SMOKE_SMTP_HOST=<宿主机IP>` 让容器内 pro 能连到测试用 SMTP sink）。
 
 环境变量：`PRO_PORT`（默认 21114）、`PRO_HOST`（默认 0.0.0.0）、`PRO_DATA_DIR`（默认 `data/`，
-内含 `pro.db` 与 `records/` 录像目录）。
+内含 `pro.db`、`records/` 录像目录；写入官方控制台到 `data/webui/` 即启用官方 WebUI 兼容层）。
 
 配合 OSS 服务端：`server/` 的 hbbs（21115-21116/21118）与 hbbr（21117/21119）照常部署
 （见 `deploy/`）。客户端填：
