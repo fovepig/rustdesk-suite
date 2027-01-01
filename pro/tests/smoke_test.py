@@ -571,6 +571,51 @@ def main():
     _, sg2 = req("GET", "/admin/api/settings", token=TOKEN)
     check("v0.3 settings exposed", "email_tfa_enabled" in sg2 and "only_admin_access_logs" in sg2 and "relay_rules" in sg2 and "notice" in sg2 and "hbbs_public_key" in sg2, sg2)
 
+    print("== disable_read_accessible / custom clients / presets / backup")
+    _, _ = req("PUT", "/admin/api/settings", {"disable_read_accessible": True}, token=TOKEN)
+    code, body = req("GET", "/api/users?current=1&pageSize=100&accessible=&status=1", token=bob_tok, expect=400)
+    check("disable_read_accessible blocks /api/users", code == 400 and isinstance(body, dict) and "disabled" in body.get("error", ""), body)
+    code, body = req("GET", "/api/peers?current=1&pageSize=100&accessible=&status=1", token=bob_tok, expect=400)
+    check("disable_read_accessible blocks /api/peers", code == 400 and "disabled" in body.get("error", ""), body)
+    code, body = req("GET", "/api/device-group/accessible?current=1&pageSize=100", token=bob_tok, expect=400)
+    check("disable_read_accessible blocks device-group accessible", code == 400, body)
+    _, _ = req("PUT", "/admin/api/settings", {"disable_read_accessible": False}, token=TOKEN)
+
+    _, cc = req("POST", "/admin/api/custom-clients", {"name": "cc1", "server": "rd.example.com", "presets": {"user_name": "bob", "device_group_name": "office", "address_book_name": "Team AB", "address_book_alias": "srv-auto", "note": "n"}}, token=TOKEN)
+    check("custom client create", cc.get("ok") is True, cc)
+    ccid = cc.get("id")
+    _, ccl = req("GET", "/admin/api/custom-clients", token=TOKEN)
+    check("custom client listed", isinstance(ccl, list) and any(x["id"] == ccid and x["version"] == 1 for x in ccl), ccl)
+    _, ccg = req("POST", f"/admin/api/custom-clients/{ccid}/render", {}, token=TOKEN)
+    toml = ccg.get("config_toml", "")
+    check("render toml has server+presets", "custom-rendezvous-server = 'rd.example.com'" in toml and "preset-user-name = 'bob'" in toml
+          and "preset-device-group-name = 'office'" in toml and "preset-address-book-name = 'Team AB'" in toml
+          and "preset-address-book-alias = 'srv-auto'" in toml and ccg.get("version") == 1, ccg)
+    _, ccu = req("PUT", f"/admin/api/custom-clients/{ccid}", {"key": "KKK", "presets": {"user_name": "bob", "note": "n2"}}, token=TOKEN)
+    check("custom client update", ccu.get("ok") is True, ccu)
+    _, ccg2 = req("POST", f"/admin/api/custom-clients/{ccid}/render", {}, token=TOKEN)
+    toml2 = ccg2.get("config_toml", "")
+    check("render after update: v2 + new key/note", ccg2.get("version") == 2 and "key = 'KKK'" in toml2 and "preset-note = 'n2'" in toml2 and "preset-user-name = 'bob'" in toml2, ccg2)
+    check("presets replaced on update", "preset-address-book-alias" not in toml2, toml2)
+    code, _ = req("DELETE", f"/admin/api/custom-clients/{ccid}", token=TOKEN)
+    check("custom client delete", code == 200)
+
+    _, si2 = req("POST", "/api/sysinfo", {"id": "666777888", "uuid": "cHJlc2V0", "username": "u", "hostname": "H", "os": "Linux", "version": "1.5.5",
+                                            "preset-user-name": "bob", "preset-device-group-name": "preset-grp", "preset-note": "pn1"})
+    check("preset sysinfo returns UPDATED", si2 == "SYSINFO_UPDATED", si2)
+    _, dv2 = req("GET", "/admin/api/devices/666777888", token=TOKEN)
+    check("preset sysinfo assigned user/group/note", dv2.get("user_name") == "bob" and dv2.get("device_group_name") == "preset-grp" and dv2.get("note") == "pn1", dv2)
+
+    import urllib.request as _u2
+    rqb = _u2.Request(BASE + "/admin/api/backup", headers={"Authorization": "Bearer " + TOKEN})
+    with _u2.urlopen(rqb, timeout=20) as respb:
+        bdata = respb.read()
+    check("backup returns sqlite snapshot", bdata[:15] == b"SQLite format 3" and len(bdata) > 10000, len(bdata))
+    code, _ = req("GET", "/admin/api/backup", expect=401)
+    check("backup requires auth", code == 401)
+    _, sg3 = req("GET", "/admin/api/settings", token=TOKEN)
+    check("v0.4 settings exposed", "disable_read_accessible" in sg3, sg3)
+
     print()
     if FAILS:
         print(f"FAILED: {len(FAILS)} checks")

@@ -70,7 +70,8 @@ API 服务器（控制面）=`http://<host>:21114`（HTTPS 反代时填 https �
 登录/2FA(强制+备用码)/邮箱验证码/OIDC/LDAP/找回密码、多地址簿+共享授权+回收站+旧版兼容、
 设备/设备组/用户分组/策略、心跳下发策略与远程断开、审计三件套+活动会话+控制台审计+仅管理员可见+保留清理、
 部署/分配 API、用户会话管理、录像、API 令牌、客户端生成器（hbbs 公钥默认）、SMTP+邀请设密链接、
-角色权限（管理员 scope 角色 / 控制角色 / 用户分组设备组授权）、geo 中继规则、站点公告、Web 控制台（12 页）。
+角色权限（管理员 scope 角色 / 控制角色 / 用户分组设备组授权）、geo 中继规则、站点公告、禁用可访问设备查询、
+自定义客户端版本管理（preset-* 预置分配）、数据库备份、Web 控制台（12 页）。
 `server/` 的 hbbs 另有可选联动补丁（`PRO_API_URL`）：DEPLOYMENT_REQUIRED / DISABLE_NEW_DEVICE /
 ACCESS_REQUIRE_LOGIN / ONLY_ADMIN_ACCESS_UNASSIGNED / ID_CHANGE_SUPPORT / 控制角色与用户分组授权 /
 geo 中继选择在 hbbs 侧生效。

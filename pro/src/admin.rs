@@ -987,6 +987,7 @@ pub async fn settings_get(State(pool): State<SqlitePool>, headers: HeaderMap) ->
         "new_user_enforce_tfa": crate::model::setting_bool(&pool, "new_user_enforce_tfa", false).await,
         "email_tfa_enabled": crate::model::setting_bool(&pool, "email_tfa_enabled", false).await,
         "only_admin_access_logs": crate::model::setting_bool(&pool, "only_admin_access_logs", false).await,
+        "disable_read_accessible": crate::model::setting_bool(&pool, "disable_read_accessible", false).await,
         "hbbs_public_key": setting(&pool, "hbbs_public_key").await.unwrap_or_default(),
         "notice": setting(&pool, "notice").await.unwrap_or_default(),
         "relay_rules": crate::model::json_setting(&pool, "relay_rules").await,
@@ -1018,7 +1019,7 @@ pub async fn settings_put(
     for key in [
         "deployment_required", "disable_new_device", "access_require_login",
         "only_admin_access_unassigned", "id_change_support", "new_user_enforce_tfa",
-        "email_tfa_enabled", "only_admin_access_logs",
+        "email_tfa_enabled", "only_admin_access_logs", "disable_read_accessible",
     ] {
         if let Some(val) = v.get(key) {
             let on = match val {
@@ -1219,35 +1220,88 @@ pub async fn api_token_delete(
     Ok(Json(json!({"ok": true})))
 }
 
-/// POST /admin/api/client-gen {server, api_server?, key?, name?} -> generated config & scripts
-pub async fn client_gen(
-    State(pool): State<SqlitePool>,
-    headers: HeaderMap,
-    body: String,
-) -> ApiResult<Json<Value>> {
-    require_scope(&pool, &headers, "clientgen").await?;
-    let v = parse_body(&body);
-    let server = sv(&v, "server").trim().to_string();
-    if server.is_empty() {
-        return Err(ApiError::bad("server is required (e.g. rustdesk.example.com)"));
+/// Preset option names accepted by the client (`RustDesk2.toml` / builtin options) and their
+/// sysinfo/assign JSON key.
+const CLIENT_PRESETS: [(&str, &str); 10] = [
+    ("user_name", "preset-user-name"),
+    ("strategy_name", "preset-strategy-name"),
+    ("device_group_name", "preset-device-group-name"),
+    ("note", "preset-note"),
+    ("device_username", "preset-device-username"),
+    ("device_name", "preset-device-name"),
+    ("address_book_name", "preset-address-book-name"),
+    ("address_book_tag", "preset-address-book-tag"),
+    ("address_book_alias", "preset-address-book-alias"),
+    ("address_book_note", "preset-address-book-note"),
+];
+
+/// Collect preset values from a JSON body: `presets` object and/or top-level snake_case keys.
+fn gather_presets(v: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    let nested = v.get("presets");
+    for (k, _) in CLIENT_PRESETS {
+        let val = nested.and_then(|p| p.get(k)).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let val = if val.is_empty() { sv(v, k) } else { val };
+        if !val.is_empty() {
+            out.insert(k.to_string(), json!(val));
+        }
     }
-    let api = {
-        let a = sv(&v, "api_server").trim().to_string();
-        if a.is_empty() { format!("http://{server}:21114") } else { a }
-    };
-    let mut key = sv(&v, "key").trim().to_string();
-    if key.is_empty() {
-        key = setting(&pool, "hbbs_public_key").await.unwrap_or_default().trim().to_string();
+    // Also accept explicit preset-* keys passed through.
+    if let Some(obj) = v.as_object() {
+        for (k, val) in obj {
+            if k.starts_with("preset-") {
+                if let Some(sv_) = val.as_str() {
+                    if !sv_.is_empty() {
+                        out.insert(k.clone(), json!(sv_));
+                    }
+                }
+            }
+        }
     }
-    let site = setting(&pool, "site_name").await.unwrap_or_default();
-    let mut opts = String::new();
-    opts.push_str(&format!("custom-rendezvous-server = '{}'\n", server.replace('\'', "")));
-    opts.push_str(&format!("relay-server = '{}'\n", server.replace('\'', "")));
-    opts.push_str(&format!("api-server = '{}'\n", api.replace('\'', "")));
+    Value::Object(out)
+}
+
+fn toml_escape(s: &str) -> String {
+    s.replace('\'', "").replace('\n', " ")
+}
+
+/// Build the client config + install scripts for the given server settings and presets.
+fn render_client_artifacts(server: &str, api: &str, key: &str, presets: &Value, site: &str) -> Value {
+    let mut toml_opts = String::new();
+    toml_opts.push_str(&format!("custom-rendezvous-server = '{}'\n", toml_escape(server)));
+    toml_opts.push_str(&format!("relay-server = '{}'\n", toml_escape(server)));
+    toml_opts.push_str(&format!("api-server = '{}'\n", toml_escape(api)));
     if !key.is_empty() {
-        opts.push_str(&format!("key = '{}'\n", key.replace('\'', "")));
+        toml_opts.push_str(&format!("key = '{}'\n", toml_escape(key)));
     }
-    let config_toml = format!("[options]\n{opts}");
+    for (snake, opt) in CLIENT_PRESETS {
+        if let Some(val) = presets.get(snake).and_then(|x| x.as_str()) {
+            if !val.is_empty() {
+                toml_opts.push_str(&format!("{opt} = '{}'\n", toml_escape(val)));
+            }
+        }
+    }
+    // passthrough preset-* keys (already option-named)
+    if let Some(obj) = presets.as_object() {
+        for (k, val) in obj {
+            if k.starts_with("preset-") {
+                if let Some(v) = val.as_str() {
+                    if !v.is_empty() {
+                        toml_opts.push_str(&format!("{k} = '{}'\n", toml_escape(v)));
+                    }
+                }
+            }
+        }
+    }
+    // de-dup preset lines (simple: keep last occurrence order as-is; duplicates are harmless in TOML? they would error -> dedup)
+    let mut seen = std::collections::HashSet::new();
+    let lines: Vec<&str> = toml_opts
+        .lines()
+        .rev()
+        .filter(|l| seen.insert(l.split(" = ").next().unwrap_or(l).to_string()))
+        .collect();
+    let toml_body: Vec<&str> = lines.into_iter().rev().collect();
+    let config_toml = format!("[options]\n{}\n", toml_body.join("\n"));
     let b64_toml = {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.encode(config_toml.as_bytes())
@@ -1280,17 +1334,207 @@ echo '{b64_toml}' | base64 -d > "$HOME/Library/Preferences/com.carriez.RustDesk/
 echo "RustDesk config written to $HOME/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml"
 "#
     );
-    Ok(Json(json!({
+    json!({
         "config_toml": config_toml,
         "windows_ps1": windows_ps1,
         "linux_sh": linux_sh,
         "macos_sh": macos_sh,
         "download_url": "https://github.com/rustdesk/rustdesk/releases/latest",
-    })))
+        "presets": presets.clone(),
+    })
+}
+
+/// POST /admin/api/client-gen — ad-hoc generation (presets accepted as top-level keys or `presets`).
+pub async fn client_gen(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    body: String,
+) -> ApiResult<Json<Value>> {
+    require_scope(&pool, &headers, "clientgen").await?;
+    let v = parse_body(&body);
+    let server = sv(&v, "server").trim().to_string();
+    if server.is_empty() {
+        return Err(ApiError::bad("server is required (e.g. rustdesk.example.com)"));
+    }
+    let api = {
+        let a = sv(&v, "api_server").trim().to_string();
+        if a.is_empty() { format!("http://{server}:21114") } else { a }
+    };
+    let mut key = sv(&v, "key").trim().to_string();
+    if key.is_empty() {
+        key = setting(&pool, "hbbs_public_key").await.unwrap_or_default().trim().to_string();
+    }
+    let site = setting(&pool, "site_name").await.unwrap_or_default();
+    let presets = gather_presets(&v);
+    Ok(Json(render_client_artifacts(&server, &api, &key, &presets, &site)))
+}
+
+// ---- saved custom client profiles (versioned) ----
+
+fn cc_json(r: &sqlx::sqlite::SqliteRow) -> Value {
+    json!({
+        "id": r.get::<i64, _>("id"),
+        "name": r.get::<String, _>("name"),
+        "server": r.get::<String, _>("server"),
+        "api_server": r.get::<String, _>("api_server"),
+        "key": r.get::<String, _>("key"),
+        "presets": parse_json_obj(&r.get::<String, _>("presets")),
+        "version": r.get::<i64, _>("version"),
+        "created_at": r.get::<i64, _>("created_at"),
+        "updated_at": r.get::<i64, _>("updated_at"),
+    })
+}
+
+pub async fn custom_clients(State(pool): State<SqlitePool>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    require_scope(&pool, &headers, "clientgen").await?;
+    let rows = sqlx::query("SELECT * FROM custom_clients ORDER BY id DESC").fetch_all(&pool).await?;
+    let data: Vec<Value> = rows.iter().map(cc_json).collect();
+    Ok(Json(json!(data)))
+}
+
+pub async fn custom_client_create(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    body: String,
+) -> ApiResult<Json<Value>> {
+    let admin_user = require_scope(&pool, &headers, "clientgen").await?;
+    let v = parse_body(&body);
+    let name = sv(&v, "name").trim().to_string();
+    let server = sv(&v, "server").trim().to_string();
+    if name.is_empty() || server.is_empty() {
+        return Err(ApiError::bad("name and server are required"));
+    }
+    let presets = gather_presets(&v);
+    let t = now();
+    let res = sqlx::query(
+        "INSERT INTO custom_clients (name, server, api_server, key, presets, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+    )
+    .bind(&name)
+    .bind(&server)
+    .bind(sv(&v, "api_server").trim().to_string())
+    .bind(sv(&v, "key").trim().to_string())
+    .bind(presets.to_string())
+    .bind(t)
+    .bind(t)
+    .execute(&pool)
+    .await
+    .map_err(|e| {
+        if e.to_string().contains("UNIQUE") {
+            ApiError::bad("client name already exists")
+        } else {
+            ApiError::from(e)
+        }
+    })?;
+    let id = res.last_insert_rowid();
+    audit_admin(&pool, &admin_user, "custom_client.create", json!({"id": id, "name": name})).await;
+    Ok(Json(json!({"ok": true, "id": id})))
+}
+
+pub async fn custom_client_update(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    body: String,
+) -> ApiResult<Json<Value>> {
+    let admin_user = require_scope(&pool, &headers, "clientgen").await?;
+    let v = parse_body(&body);
+    let row = sqlx::query("SELECT id FROM custom_clients WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("custom client not found"))?;
+    let _ = row;
+    for (key, col) in [("name", "name"), ("server", "server"), ("api_server", "api_server"), ("key", "key")] {
+        if let Some(val) = v.get(key).and_then(|x| x.as_str()) {
+            sqlx::query(&format!("UPDATE custom_clients SET {col} = ? WHERE id = ?"))
+                .bind(val.trim())
+                .bind(id)
+                .execute(&pool)
+                .await?;
+        }
+    }
+    if v.get("presets").is_some() || v.get("user_name").is_some() {
+        let presets = gather_presets(&v);
+        sqlx::query("UPDATE custom_clients SET presets = ? WHERE id = ?")
+            .bind(presets.to_string())
+            .bind(id)
+            .execute(&pool)
+            .await?;
+    }
+    sqlx::query("UPDATE custom_clients SET version = version + 1, updated_at = ? WHERE id = ?")
+        .bind(now())
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    audit_admin(&pool, &admin_user, "custom_client.update", json!({"id": id})).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn custom_client_delete(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let admin_user = require_scope(&pool, &headers, "clientgen").await?;
+    sqlx::query("DELETE FROM custom_clients WHERE id = ?").bind(id).execute(&pool).await?;
+    audit_admin(&pool, &admin_user, "custom_client.delete", json!({"id": id})).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// POST /admin/api/custom-clients/{id}/render -> artifacts for the saved profile
+pub async fn custom_client_render(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    require_scope(&pool, &headers, "clientgen").await?;
+    let row = sqlx::query("SELECT * FROM custom_clients WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("custom client not found"))?;
+    let server: String = row.get("server");
+    let mut api: String = row.get("api_server");
+    if api.is_empty() {
+        api = format!("http://{server}:21114");
+    }
+    let mut key: String = row.get("key");
+    if key.is_empty() {
+        key = setting(&pool, "hbbs_public_key").await.unwrap_or_default().trim().to_string();
+    }
+    let presets = parse_json_obj(&row.get::<String, _>("presets"));
+    let site = setting(&pool, "site_name").await.unwrap_or_default();
+    let mut out = render_client_artifacts(&server, &api, &key, &presets, &site);
+    out["name"] = json!(row.get::<String, _>("name"));
+    out["version"] = json!(row.get::<i64, _>("version"));
+    Ok(Json(out))
+}
+
+/// GET /admin/api/backup — consistent SQLite snapshot of pro.db (VACUUM INTO).
+pub async fn backup(State(pool): State<SqlitePool>, headers: HeaderMap) -> ApiResult<Response> {
+    require_scope(&pool, &headers, "settings").await?;
+    let dir = crate::util::records_dir().parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
+    let tmp = dir.join(format!("backup-{}.db", new_guid()));
+    let _ = tokio::fs::remove_file(&tmp).await;
+    let tmp_str = tmp.to_string_lossy().replace('\'', "''");
+    sqlx::raw_sql(&format!("VACUUM INTO '{tmp_str}'"))
+        .execute(&pool)
+        .await
+        .map_err(|e| ApiError::internal(format!("backup failed: {e}")))?;
+    let bytes = tokio::fs::read(&tmp).await.map_err(|e| ApiError::internal(format!("read backup: {e}")))?;
+    let _ = tokio::fs::remove_file(&tmp).await;
+    let mut resp = bytes.into_response();
+    resp.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/octet-stream"));
+    let disp = format!("attachment; filename=\"pro-backup-{}.db\"", now());
+    if let Ok(hv) = header::HeaderValue::from_str(&disp) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+    }
+    Ok(resp)
 }
 
 #[allow(dead_code)]
 pub fn _unused(_: StatusCode) {}
+
 
 
 // ---------------------------------------------------------------------------

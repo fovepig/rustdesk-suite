@@ -73,7 +73,7 @@ pro/
 | 远程断开活动会话（heartbeat disconnect 指令） | ✅ | ✅ | 控制台"断开连接"→ 下次心跳下发 |
 | 会话录像上传 `/api/record` | ✅ | ✅ | new/part/tail/remove；控制台列表/下载/删除 |
 | 服务器 API 令牌（Tokens） | ✅ | ✅ | 控制台生成 `rdpro_...`、哈希存储 |
-| 自定义客户端生成器 | ✅ | ⚠️ 等价实现 | 生成 `RustDesk2.toml` + Win/mac/Linux 一键配置脚本（代替云构建签名安装包） |
+| 自定义客户端生成器 + 版本管理 | ✅ | ✅ 等价实现 | 保存客户端配置（名称/服务器/Key/**preset-\* 预置分配**），每次编辑版本号 +1；一键生成 `RustDesk2.toml` + Win/mac/Linux 配置脚本（代替云构建签名安装包；预置分配在首次 sysinfo 上报时自动绑定用户/分组/地址簿） |
 | 多中继/中继 geo 规则（CIDR→中继） | ✅ | ✅ 基础 | `relay_rules` 设置；hbbs 打洞/RelayResponse 时按客户端 IP 覆盖中继（hbr 多中继+IP 规则，代替官方 GeoIP 库） |
 | 服务器公钥展示 / 生成器默认 Key | ✅ | ✅ 基础 | `hbbs_public_key` 设置；客户端生成器未填 Key 时默认使用 |
 | 用户登录会话管理（列表/单删/全部下线） | ✅ | ✅ | 控制台用户页「会话」 |
@@ -82,6 +82,8 @@ pro/
 | 团队（team） | ✅ | ❌ | — |
 | 站点公告 | ✅ | ✅ | `notice` 设置，控制台概览顶部横幅 |
 | 审计日志仅管理员可见（ONLY_ADMIN_ACCESS_LOGS） | ✅ | ✅ | 开启后非管理员/非审计角色调审计列表接口 403 |
+| 禁用「可访问设备」查询（DISABLE_READ_ACCESSIBLE） | ✅ | ✅ | 三个 accessible 接口返回 `Retrieving accessible devices is disabled.`（客户端自动清空列表） |
+| 数据库备份 | ✅（文件级） | ✅ | 设置页「下载 pro.db 备份」：VACUUM INTO 一致性快照 |
 | 自定义客户端版本管理 | ✅ | ❌ | — |
 | Web 控制台 | ✅ 27 页 | ✅ 12 页 | 概览/设备/用户/角色/设备分组/用户分组/策略/共享地址簿/审计/会话记录/客户端生成/设置（按角色 scope 裁剪导航） |
 

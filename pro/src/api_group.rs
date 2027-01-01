@@ -1,7 +1,7 @@
 //! "Accessible devices" panel: GET /api/users, /api/peers, /api/device-group/accessible
 use crate::auth::auth_user;
 use crate::model::{device_by_id, group_name, user_name_by_id};
-use crate::util::{page_bounds, ApiResult};
+use crate::util::{page_bounds, ApiError, ApiResult};
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
@@ -15,6 +15,9 @@ pub async fn users(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
     let user = auth_user(&pool, &headers).await?;
+    if crate::model::setting_bool(&pool, "disable_read_accessible", false).await {
+        return Err(ApiError::bad("Retrieving accessible devices is disabled."));
+    }
     let (_c, page_size, offset) = page_bounds(&q);
     let status_filter: Option<i64> = q.get("status").and_then(|s| s.parse().ok());
     let (total, rows) = if crate::auth::has_scope(&pool, &user, "devices").await {
@@ -71,6 +74,9 @@ pub async fn peers(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
     let user = auth_user(&pool, &headers).await?;
+    if crate::model::setting_bool(&pool, "disable_read_accessible", false).await {
+        return Err(ApiError::bad("Retrieving accessible devices is disabled."));
+    }
     let (_c, page_size, offset) = page_bounds(&q);
     let (total, rows) = if crate::auth::has_scope(&pool, &user, "devices").await {
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices").fetch_one(&pool).await?;
@@ -129,6 +135,9 @@ pub async fn device_group_accessible(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
     let user = auth_user(&pool, &headers).await?;
+    if crate::model::setting_bool(&pool, "disable_read_accessible", false).await {
+        return Err(ApiError::bad("Retrieving accessible devices is disabled."));
+    }
     let (_c, page_size, offset) = page_bounds(&q);
     let (total, rows) = if crate::auth::has_scope(&pool, &user, "groups").await {
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_groups").fetch_one(&pool).await?;
