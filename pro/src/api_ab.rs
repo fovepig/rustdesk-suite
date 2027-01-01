@@ -360,6 +360,34 @@ pub async fn ab_peer_delete(
     if let Value::Array(ids) = v {
         for id in ids {
             if let Some(id) = id.as_str() {
+                // Move the peer row into the recycle bin (restorable from the console).
+                if let Some(row) = sqlx::query("SELECT * FROM ab_peers WHERE ab_guid = ? AND id = ?")
+                    .bind(&guid)
+                    .bind(id)
+                    .fetch_optional(&pool)
+                    .await?
+                {
+                    let mut m = serde_json::Map::new();
+                    for col in [
+                        "id", "hash", "password", "alias", "note", "username", "hostname", "platform",
+                        "tags", "force_always_relay", "rdp_port", "rdp_username", "login_name",
+                        "device_group_name",
+                    ] {
+                        let val: String = row.try_get(col).unwrap_or_default();
+                        m.insert(col.to_string(), json!(val));
+                    }
+                    let same: Option<i64> = row.try_get("same_server").unwrap_or(None);
+                    if let Some(s) = same {
+                        m.insert("same_server".into(), json!(s));
+                    }
+                    sqlx::query("INSERT INTO ab_bin (ab_guid, peer_id, data, deleted_at) VALUES (?, ?, ?, ?)")
+                        .bind(&guid)
+                        .bind(id)
+                        .bind(Value::Object(m).to_string())
+                        .bind(now())
+                        .execute(&pool)
+                        .await?;
+                }
                 sqlx::query("DELETE FROM ab_peers WHERE ab_guid = ? AND id = ?")
                     .bind(&guid)
                     .bind(id)

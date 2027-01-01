@@ -95,7 +95,7 @@ async function afterLogin(token) {
 }
 
 const VIEW_SCOPE = {
-  dashboard: '', devices: 'devices', users: 'users', roles: 'roles', groups: 'groups',
+  dashboard: '', devices: 'devices', users: 'users', roles: 'roles', groups: 'groups', usergroups: 'groups',
   strategies: 'strategies', addressbook: 'addressbooks', audits: 'audits',
   records: 'records', clientgen: 'clientgen', settings: 'settings',
 };
@@ -145,6 +145,7 @@ async function viewDashboard() {
   const o = await api('/admin/api/overview');
   $('#main').innerHTML = `
     <h2 class="page-title">概览</h2>
+    ${o.notice ? `<div class="card" style="border-color:#fde68a;background:#fffbeb;margin-bottom:14px"><b>公告：</b>${esc(o.notice)}</div>` : ''}
     <div class="grid-cards">
       <div class="stat green"><div class="num">${o.devices_online}</div><div class="lab">在线设备</div></div>
       <div class="stat"><div class="num">${o.devices_total}</div><div class="lab">设备总数</div></div>
@@ -280,6 +281,7 @@ async function viewUsers() {
         <button class="btn small" data-uact="tfa" data-id="${u.id}" data-on="${u.tfa_enabled ? 1 : 0}">${u.tfa_enabled ? '关闭2FA' : '开启2FA'}</button>
         ${u.tfa_enabled ? `<button class="btn small" data-uact="bk" data-id="${u.id}">备用码</button>` : ''}
         <button class="btn small" data-uact="invite" data-id="${u.id}">邀请</button>
+        <button class="btn small" data-uact="sess" data-id="${u.id}">会话</button>
         <button class="btn small danger" data-uact="del" data-id="${u.id}">删除</button>
       </td>
     </tr>`).join('');
@@ -324,6 +326,15 @@ async function viewUsers() {
         <p class="muted" style="margin-top:0">每个备用码只能使用一次，请妥善保存：</p>
         <pre class="code">${esc((res.codes || []).join('\n'))}</pre>`,
         `<button class="btn primary" onclick="closeModal()">完成</button>`);
+    }
+    if (act === 'sess') {
+      const list = await api(`/admin/api/users/${id}/sessions`);
+      const rows = list.map((s) => `<tr><td class="mono">${esc(s.key)}…</td><td>${esc(s.device_id || '-')}</td><td class="muted" style="font-size:12px">${fmtTime(s.created_at)}</td><td class="muted" style="font-size:12px">${s.expired ? '已过期' : fmtTime(s.expires_at)}</td><td><button class="btn small danger" data-sdel="${esc(s.key)}">下线</button></td></tr>`).join('');
+      openModal(`登录会话（用户 ${id}）`, `
+        <table><thead><tr><th>令牌</th><th>设备</th><th>登录时间</th><th>过期</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="5" class="empty">无活动会话</td></tr>'}</tbody></table>`,
+        `<button class="btn danger" id="sess-all">全部下线</button><button class="btn primary" onclick="closeModal()">关闭</button>`);
+      $$('[data-sdel]').forEach((b) => b.onclick = async () => { const r = await api(`/admin/api/users/${id}/sessions/delete`, 'POST', { key: b.dataset.sdel }); toast('已下线 ' + r.removed); b.closest('tr').remove(); });
+      $('#sess-all').onclick = async () => { const r = await api(`/admin/api/users/${id}/logout-all`, 'POST', {}); toast('已下线全部会话 (' + r.removed + ')'); closeModal(); };
     }
     if (act === 'invite') {
       const res = await api('/admin/api/invites', 'POST', { user_id: id, send_email: false });
@@ -636,6 +647,7 @@ async function viewAbPeers(p) {
     <div class="toolbar">
       <span class="muted">标签：${tags.map((t) => `<span class="badge" style="background:#${(t.color >>> 0).toString(16).padStart(8, '0').slice(2)}22">${esc(t.name)}</span>`).join('') || '无'}</span>
       <span class="grow"></span>
+      <button class="btn" id="ab-bin">回收站</button>
       <button class="btn" id="ab-addtag">+ 标签</button>
       <button class="btn primary" id="ae-addpeer">+ 添加联系人</button>
     </div>
@@ -660,6 +672,14 @@ async function viewAbPeers(p) {
         closeModal(); toast('已添加'); viewAbPeers(p);
       } catch (e) { toast(e.message, true); }
     };
+  };
+  $('#ab-bin').onclick = async () => {
+    const list = await api('/admin/api/ab-bin?ab=' + encodeURIComponent(p.guid));
+    const rows = list.map((x) => `<tr><td class="mono">${esc(x.peer_id)}</td><td>${esc((x.peer && x.peer.alias) || '')}</td><td class="muted" style="font-size:12px">${fmtTime(x.deleted_at)}</td><td><button class="btn small" data-brest="${x.id}">恢复</button></td></tr>`).join('');
+    openModal('回收站 · ' + p.name, `<table><thead><tr><th>ID</th><th>别名</th><th>删除时间</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="4" class="empty">回收站为空</td></tr>'}</tbody></table>`,
+      `<button class="btn danger" id="bin-empty">清空回收站</button><button class="btn primary" onclick="closeModal()">关闭</button>`);
+    $$('[data-brest]').forEach((b) => b.onclick = async () => { await api('/admin/api/ab-bin/restore', 'POST', { id: Number(b.dataset.brest) }); toast('已恢复'); closeModal(); viewAbPeers(p); });
+    $('#bin-empty').onclick = async () => { if (!confirm('清空回收站？不可恢复')) return; await api('/admin/api/ab-bin?ab=' + encodeURIComponent(p.guid), 'DELETE'); toast('已清空'); closeModal(); };
   };
   $('#ab-addtag').onclick = () => {
     openModal('添加标签', `<div class="form-row"><label>标签名</label><input type="text" id="tg-name"></div>
@@ -791,6 +811,81 @@ async function viewClientGen() {
   };
 }
 
+// ------------------------------------------------------------------ user groups
+async function viewUserGroups() {
+  await loadRefs();
+  const list = await api('/admin/api/user-groups');
+  const rows = list.map((g) => `
+    <tr>
+      <td>${g.id}</td><td><b>${esc(g.name)}</b></td>
+      <td>${(g.members || []).map((m) => `<span class="badge blue">${esc(m.user_name || m.user_id)}</span>`).join('') || '<span class="muted">-</span>'}</td>
+      <td>${(g.device_groups || []).map((d) => `<span class="badge">${esc(d.name || d.device_group_id)}</span>`).join('') || '<span class="muted">-</span>'}</td>
+      <td>${esc(g.note || '')}</td>
+      <td class="ops"><button class="btn small" data-ugact="members" data-id="${g.id}">成员/设备组</button><button class="btn small" data-ugact="edit" data-id="${g.id}">编辑</button><button class="btn small danger" data-ugact="del" data-id="${g.id}">删除</button></td>
+    </tr>`).join('');
+  $('#main').innerHTML = `
+    <h2 class="page-title">用户分组</h2>
+    <div class="toolbar"><button class="btn primary" id="ug-new">新建用户分组</button><span class="grow"></span><button class="btn" id="ug-refresh">刷新</button></div>
+    <table><thead><tr><th>ID</th><th>名称</th><th>成员</th><th>可访问设备组</th><th>说明</th><th>操作</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="6" class="empty">暂无用户分组</td></tr>'}</tbody></table>
+    <div class="muted" style="margin-top:10px;font-size:12px">用户分组成员 + 关联的设备组 = 授予访问权限：账号可连接其所属用户组关联设备组内的设备（在自己的设备、角色白名单之外追加授权，由 hbbs 联动执行）。</div>`;
+  $('#ug-new').onclick = () => editUserGroup(null);
+  $('#ug-refresh').onclick = () => viewUserGroups();
+  $$('[data-ugact]').forEach((b) => b.addEventListener('click', async () => {
+    const id = Number(b.dataset.id);
+    if (b.dataset.ugact === 'edit') editUserGroup(list.find((x) => x.id === id));
+    if (b.dataset.ugact === 'members') ugMembersModal(id);
+    if (b.dataset.ugact === 'del') { if (confirm('删除用户分组？')) { await api(`/admin/api/user-groups/${id}`, 'DELETE'); toast('已删除'); viewUserGroups(); } }
+  }));
+}
+
+function editUserGroup(g) {
+  const isNew = !g;
+  g = g || { name: '', note: '' };
+  openModal(isNew ? '新建用户分组' : '编辑用户分组', `
+    <div class="form-row"><label>名称 *</label><input type="text" id="uge-name" value="${esc(g.name)}"></div>
+    <div class="form-row"><label>说明</label><input type="text" id="uge-note" value="${esc(g.note || '')}"></div>`,
+    `<button class="btn" onclick="closeModal()">取消</button><button class="btn primary" id="uge-save">保存</button>`);
+  $('#uge-save').onclick = async () => {
+    try {
+      const body = { name: $('#uge-name').value.trim(), note: $('#uge-note').value };
+      if (isNew) await api('/admin/api/user-groups', 'POST', body);
+      else await api(`/admin/api/user-groups/${g.id}`, 'PUT', body);
+      closeModal(); toast('已保存'); viewUserGroups();
+    } catch (e) { toast(e.message, true); }
+  };
+}
+
+async function ugMembersModal(id) {
+  await loadRefs();
+  const list = await api('/admin/api/user-groups');
+  const g = list.find((x) => x.id === id);
+  if (!g) return;
+  const memberIds = new Set((g.members || []).map((m) => m.user_id));
+  const dgIds = new Set((g.device_groups || []).map((d) => d.device_group_id));
+  const userOpts = (S.cache.users || []).filter((u) => !memberIds.has(u.id)).map((u) => `<option value="${u.id}">${esc(u.name)}</option>`).join('');
+  const dgOpts = (S.cache.groups || []).filter((x) => !dgIds.has(x.id)).map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join('');
+  openModal(`用户分组 · ${g.name}`, `
+    <div class="two-col">
+      <div>
+        <b>成员</b>
+        <table style="margin:8px 0"><tbody>${(g.members || []).map((m) => `<tr><td>${esc(m.user_name || m.user_id)}</td><td style="width:1%"><button class="btn small danger" data-mdel="${m.user_id}">移除</button></td></tr>`).join('') || '<tr><td class="empty">无成员</td></tr>'}</tbody></table>
+        <div class="toolbar"><select id="ug-adduser">${userOpts || '<option value="">（无）</option>'}</select><button class="btn small primary" id="ug-adduser-btn">添加成员</button></div>
+      </div>
+      <div>
+        <b>关联设备组（授予访问）</b>
+        <table style="margin:8px 0"><tbody>${(g.device_groups || []).map((d) => `<tr><td>${esc(d.name || d.device_group_id)}</td><td style="width:1%"><button class="btn small danger" data-dgdel="${d.device_group_id}">移除</button></td></tr>`).join('') || '<tr><td class="empty">未关联设备组</td></tr>'}</tbody></table>
+        <div class="toolbar"><select id="ug-adddg">${dgOpts || '<option value="">（无）</option>'}</select><button class="btn small primary" id="ug-adddg-btn">关联设备组</button></div>
+      </div>
+    </div>`,
+    `<button class="btn primary" onclick="closeModal()">关闭</button>`);
+  const reload = () => ugMembersModal(id);
+  $('#ug-adduser-btn').onclick = async () => { const v = $('#ug-adduser').value; if (!v) return; await api(`/admin/api/user-groups/${id}/members`, 'POST', { user_id: Number(v) }); toast('已添加'); reload(); };
+  $('#ug-adddg-btn').onclick = async () => { const v = $('#ug-adddg').value; if (!v) return; await api(`/admin/api/user-groups/${id}/device-groups`, 'POST', { device_group_id: Number(v) }); toast('已关联'); reload(); };
+  $$('[data-mdel]').forEach((b) => b.onclick = async () => { await api(`/admin/api/user-groups/${id}/members/${b.dataset.mdel}`, 'DELETE'); toast('已移除'); reload(); });
+  $$('[data-dgdel]').forEach((b) => b.onclick = async () => { await api(`/admin/api/user-groups/${id}/device-groups/${b.dataset.dgdel}`, 'DELETE'); toast('已移除'); reload(); });
+}
+
 // ------------------------------------------------------------------ roles
 const ADMIN_SCOPES = [
   ['devices', '设备管理'], ['users', '用户'], ['roles', '角色'], ['groups', '设备分组'],
@@ -913,7 +1008,18 @@ async function viewSettings() {
       ${chk('ac-admin', '仅管理员可访问未分配设备（ONLY_ADMIN_ACCESS_UNASSIGNED）', st.only_admin_access_unassigned)}
       ${chk('ac-idchange', '允许客户端更换 ID（ID_CHANGE_SUPPORT）', st.id_change_support)}
       ${chk('ac-enftfa', '新用户强制启用 2FA（NEW_USER_ENFORCE_TFA：新建用户自动生成 TOTP）', st.new_user_enforce_tfa)}
+      ${chk('ac-emailtfa', '邮箱验证码二次验证（EMAIL_TFA_ENABLED：未启用 TOTP 的用户登录时向邮箱发送验证码）', st.email_tfa_enabled)}
+      ${chk('ac-admlogs', '审计日志仅管理员可查（ONLY_ADMIN_ACCESS_LOGS）', st.only_admin_access_logs)}
       <button class="btn primary" id="ac-save">保存访问控制</button>
+    </div>
+
+    <div class="card" style="margin-top:16px;max-width:760px">
+      <div class="sec-title" style="margin-top:0">站点公告 / hbbs 公钥 / 中继 Geo 规则</div>
+      <div class="form-row"><label>站点公告（显示在控制台概览顶部，留空不显示）</label><textarea id="st-notice" style="min-height:52px">${esc(st.notice || '')}</textarea></div>
+      <div class="form-row"><label>hbbs 公钥（id_ed25519.pub 内容；客户端生成器未填 Key 时默认使用）</label><input type="text" id="st-pubkey" value="${esc(st.hbbs_public_key || '')}"></div>
+      <div class="form-row"><label>中继 Geo 规则（JSON 数组：[{"cidr":"10.0.0.0/8","relay":"relay-a.example.com:21117"}]，按客户端 IP 选择中继，首个匹配生效）</label>
+        <textarea id="st-relay" placeholder='[{"cidr":"10.0.0.0/8","relay":"relay-a:21117"}]'>${esc(JSON.stringify(st.relay_rules || [], null, 1))}</textarea></div>
+      <button class="btn primary" id="st2-save">保存站点/中继</button>
     </div>
 
     <div class="card" style="margin-top:16px;max-width:760px">
@@ -989,8 +1095,18 @@ async function viewSettings() {
         deployment_required: $('#ac-deploy').checked, disable_new_device: $('#ac-newdev').checked,
         access_require_login: $('#ac-login').checked, only_admin_access_unassigned: $('#ac-admin').checked,
         id_change_support: $('#ac-idchange').checked, new_user_enforce_tfa: $('#ac-enftfa').checked,
+        email_tfa_enabled: $('#ac-emailtfa').checked, only_admin_access_logs: $('#ac-admlogs').checked,
       });
       toast('已保存访问控制');
+    } catch (e) { toast(e.message, true); }
+  };
+  $('#st2-save').onclick = async () => {
+    try {
+      let rules = [];
+      const raw = $('#st-relay').value.trim();
+      if (raw) { rules = JSON.parse(raw); if (!Array.isArray(rules)) throw new Error('中继规则必须是 JSON 数组'); }
+      await api('/admin/api/settings', 'PUT', { notice: $('#st-notice').value, hbbs_public_key: $('#st-pubkey').value.trim(), relay_rules: rules });
+      toast('已保存');
     } catch (e) { toast(e.message, true); }
   };
   $('#sm-save').onclick = async () => {
@@ -1091,7 +1207,7 @@ async function showInvitePage() {
 
 // ------------------------------------------------------------------ boot
 const VIEWS = {
-  dashboard: viewDashboard, devices: viewDevices, users: viewUsers, roles: viewRoles, groups: viewGroups,
+  dashboard: viewDashboard, devices: viewDevices, users: viewUsers, roles: viewRoles, groups: viewGroups, usergroups: viewUserGroups,
   strategies: viewStrategies, addressbook: viewAddressbook, audits: viewAudits,
   records: viewRecords, clientgen: viewClientGen, settings: viewSettings,
 };
@@ -1106,6 +1222,13 @@ function boot() {
   };
   $('#login-pass').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#login-btn').click(); });
   $('#login-user').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#login-pass').focus(); });
+  const forgot = $('#forgot-link');
+  if (forgot) forgot.onclick = async () => {
+    const email = prompt('输入账号邮箱，将发送重置密码链接：');
+    if (!email) return;
+    try { await api('/api/password/reset-request', 'POST', { email: email.trim() }); toast('如果该邮箱存在，重置链接已发送'); }
+    catch (e) { toast(e.message, true); }
+  };
   $('#logout-btn').onclick = async () => {
     try { await api('/api/logout', 'POST', {}); } catch (e) { }
     S.token = ''; S.user = null; localStorage.removeItem('rdpro_token');

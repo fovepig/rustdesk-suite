@@ -646,6 +646,9 @@ impl RendezvousServer {
                         } else if rr.relay_server == self.inner.local_ip {
                             rr.relay_server = self.get_relay_server(addr.ip(), addr_b.ip());
                         }
+                        if let Some(r) = crate::pro_gate::choose_relay(&addr.ip().to_string(), &rr.relay_server).await {
+                            rr.relay_server = r;
+                        }
                     }
                     msg_out.set_relay_response(rr);
                     allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
@@ -861,6 +864,10 @@ impl RendezvousServer {
             let peer_is_lan = self.is_lan(peer_addr);
             let is_lan = self.is_lan(addr);
             let mut relay_server = self.get_relay_server(addr.ip(), peer_addr.ip());
+            // rustdesk-pro geo relay rules (optional).
+            if let Some(r) = crate::pro_gate::choose_relay(&addr.ip().to_string(), &relay_server).await {
+                relay_server = r;
+            }
             if ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (peer_is_lan ^ is_lan) {
                 if peer_is_lan {
                     // https://github.com/rustdesk/rustdesk-server/issues/24

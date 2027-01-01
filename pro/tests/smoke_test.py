@@ -379,6 +379,198 @@ def main():
     _, sg = req("GET", "/admin/api/settings", token=TOKEN)
     check("access-control settings exposed", "deployment_required" in sg and "new_user_enforce_tfa" in sg and "smtp" in sg and "session_expire_hours" in sg, sg)
 
+    print("== user groups -> device group grants")
+    _, cr2 = req("POST", "/admin/api/roles", {"name": "deny-all-groups", "kind": "control", "permissions": {"all_groups": False, "groups": []}}, token=TOKEN)
+    check("create deny-all control role", cr2.get("ok") is True, cr2)
+    _, _ = req("PUT", f"/admin/api/users/{bob_id}", {"control_role_id": cr2.get("id")}, token=TOKEN)
+    _, _ = req("PUT", "/admin/api/devices/888888888", {"device_group_id": 0}, token=TOKEN)
+    _, r = req("POST", "/api/internal/hbbs/check", {"op": "punch", "from_id": "999999999", "to_id": "888888888"})
+    check("control role denies (baseline)", r.get("result") == "deny", r)
+    _, sg = req("POST", "/admin/api/device-groups", {"name": "secgrp"}, token=TOKEN)
+    secg = sg.get("id")
+    _, _ = req("PUT", "/admin/api/devices/888888888", {"device_group_id": secg}, token=TOKEN)
+    _, r = req("POST", "/api/internal/hbbs/check", {"op": "punch", "from_id": "999999999", "to_id": "888888888"})
+    check("still denied before user-group link", r.get("result") == "deny", r)
+    _, ug = req("POST", "/admin/api/user-groups", {"name": "teamA", "note": "n"}, token=TOKEN)
+    check("create user group", ug.get("ok") is True, ug)
+    ugid = ug.get("id")
+    _, _ = req("POST", f"/admin/api/user-groups/{ugid}/members", {"user_id": bob_id}, token=TOKEN)
+    _, _ = req("POST", f"/admin/api/user-groups/{ugid}/device-groups", {"device_group_id": secg}, token=TOKEN)
+    _, r = req("POST", "/api/internal/hbbs/check", {"op": "punch", "from_id": "999999999", "to_id": "888888888"})
+    check("user-group grant allows punch through control role", r.get("result") == "ok", r)
+    _, ugl = req("GET", "/admin/api/user-groups", token=TOKEN)
+    ug0 = (ugl if isinstance(ugl, list) else [{}])[0]
+    check("user group list shape", ug0.get("name") == "teamA" and any(m.get("user_id") == bob_id for m in ug0.get("members", []))
+          and any(d.get("device_group_id") == secg for d in ug0.get("device_groups", [])), ug0)
+    _, _ = req("DELETE", f"/admin/api/user-groups/{ugid}/device-groups/{secg}", token=TOKEN)
+    _, r = req("POST", "/api/internal/hbbs/check", {"op": "punch", "from_id": "999999999", "to_id": "888888888"})
+    check("unlink revokes grant", r.get("result") == "deny", r)
+    _, _ = req("PUT", f"/admin/api/users/{bob_id}", {"control_role_id": 0}, token=TOKEN)
+
+    print("== sessions")
+    _, su = req("POST", "/admin/api/users", {"name": "sessuser", "password": "sesspass1"}, token=TOKEN)
+    suid = su.get("id")
+    _, sl = req("POST", "/api/login", {"username": "sessuser", "password": "sesspass1", "id": "121212121", "uuid": "c2Vzcw==", "type": "account"})
+    stok = sl.get("access_token")
+    _, sessl = req("GET", f"/admin/api/users/{suid}/sessions", token=TOKEN)
+    check("sessions listed", isinstance(sessl, list) and len(sessl) >= 1 and len(sessl[0].get("key", "")) >= 8, sessl)
+    key = sessl[0]["key"]
+    _, sd = req("POST", f"/admin/api/users/{suid}/sessions/delete", {"key": key}, token=TOKEN)
+    check("session delete removes one", sd.get("removed", 0) >= 1, sd)
+    code, _ = req("POST", "/api/currentUser", {}, token=stok, expect=401)
+    check("deleted session token rejected", code == 401)
+    _, sl2 = req("POST", "/api/login", {"username": "sessuser", "password": "sesspass1", "id": "121212121", "uuid": "c2Vzcw==", "type": "account"})
+    _, lo = req("POST", f"/admin/api/users/{suid}/logout-all", token=TOKEN)
+    check("logout-all removes sessions", lo.get("removed", 0) >= 1, lo)
+    code, _ = req("POST", "/api/currentUser", {}, token=sl2.get("access_token"), expect=401)
+    check("logout-all invalidates token", code == 401)
+
+    print("== smtp sink: email tfa + password reset")
+    import socket, threading
+    class SmtpSink:
+        def __init__(self):
+            self.msgs = []
+            self.sock = socket.socket()
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind(("127.0.0.1", 0))
+            self.port = self.sock.getsockname()[1]
+            self.sock.listen(5)
+            threading.Thread(target=self._loop, daemon=True).start()
+        def _loop(self):
+            while True:
+                try:
+                    c, _ = self.sock.accept()
+                except Exception:
+                    break
+                threading.Thread(target=self._handle, args=(c,), daemon=True).start()
+        def _handle(self, c):
+            try:
+                f = c.makefile("rwb")
+                c.sendall(b"220 sink ESMTP\r\n")
+                data_mode = False
+                buf = []
+                while True:
+                    line = f.readline()
+                    if not line:
+                        break
+                    if data_mode:
+                        if line.strip() == b".":
+                            data_mode = False
+                            raw = b"".join(buf).decode("utf-8", "replace")
+                            self.msgs.append(raw)
+                            buf = []
+                            c.sendall(b"250 OK\r\n")
+                        else:
+                            buf.append(line)
+                        continue
+                    cmd = line.strip().upper()
+                    if cmd.startswith(b"EHLO") or cmd.startswith(b"HELO"):
+                        c.sendall(b"250-sink\r\n250 OK\r\n")
+                    elif cmd.startswith(b"MAIL") or cmd.startswith(b"RCPT"):
+                        c.sendall(b"250 OK\r\n")
+                    elif cmd.startswith(b"DATA"):
+                        data_mode = True
+                        c.sendall(b"354 go\r\n")
+                    elif cmd.startswith(b"QUIT"):
+                        c.sendall(b"221 bye\r\n")
+                        break
+                    else:
+                        c.sendall(b"250 OK\r\n")
+            except Exception:
+                pass
+            finally:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+        def wait_msg(self, n, timeout=8):
+            import time as _t
+            end = _t.time() + timeout
+            while _t.time() < end:
+                if len(self.msgs) > n:
+                    return self.msgs[n]
+                _t.sleep(0.05)
+            return ""
+    def mail_text(raw):
+        import base64 as _b64, re as _re
+        # decode any base64 payload after the header separator
+        parts = raw.split("\r\n\r\n", 1) if "\r\n\r\n" in raw else raw.split("\n\n", 1)
+        body = parts[1] if len(parts) > 1 else raw
+        txt = body
+        try:
+            joined = "".join(body.split())
+            txt = _b64.b64decode(joined).decode("utf-8", "replace")
+        except Exception:
+            pass
+        return txt
+    sink = SmtpSink()
+    _, _ = req("PUT", "/admin/api/settings", {"smtp": {"host": "127.0.0.1", "port": sink.port, "username": "", "password": "", "from": "noreply@test.local", "encryption": "none"}, "api_base_url": "http://example:21114"}, token=TOKEN)
+    _, stt = req("POST", "/admin/api/smtp/test", {"to": "x@test.local"}, token=TOKEN)
+    check("smtp sink receives test mail", stt.get("ok") is True and sink.wait_msg(0) != "", stt)
+    _, mu = req("POST", "/admin/api/users", {"name": "mailuser", "password": "mailpass1", "email": "mailuser@test.local"}, token=TOKEN)
+    muid = mu.get("id")
+    _, _ = req("PUT", "/admin/api/settings", {"email_tfa_enabled": True}, token=TOKEN)
+    n_before = len(sink.msgs)
+    _, ml = req("POST", "/api/login", {"username": "mailuser", "password": "mailpass1", "id": "343434343", "uuid": "bWFpbA==", "type": "account"})
+    check("email tfa returns email_check", ml.get("type") == "email_check" and ml.get("tfa_type") in ("", None) and ml.get("secret"), ml)
+    raw = sink.wait_msg(n_before)
+    import re as _re
+    mcode = _re.search(r"\b(\d{6})\b", mail_text(raw))
+    check("verification mail contains 6-digit code", bool(mcode), raw[:120])
+    if mcode:
+        _, ml2 = req("POST", "/api/login", {"username": "mailuser", "type": "email_code", "verificationCode": mcode.group(1), "secret": ml.get("secret"), "id": "343434343", "uuid": "bWFpbA=="})
+        check("email code step 2 -> access_token", ml2.get("type") == "access_token" and ml2.get("access_token"), ml2)
+    _, _ = req("PUT", "/admin/api/settings", {"email_tfa_enabled": False}, token=TOKEN)
+    n_before = len(sink.msgs)
+    _, rr = req("POST", "/api/password/reset-request", {"email": "mailuser@test.local"})
+    check("reset request accepted", rr.get("ok") is True, rr)
+    raw = sink.wait_msg(n_before)
+    mtok = _re.search(r"token=([0-9a-f]{16,})", mail_text(raw))
+    check("reset mail contains invite token", bool(mtok), raw[:160])
+    if mtok:
+        tokr = mtok.group(1)
+        _, ic2 = req("GET", f"/api/invite/check?token={tokr}")
+        check("reset token valid", ic2.get("name") == "mailuser", ic2)
+        code, _ = req("POST", "/api/invite/accept", {"token": tokr, "password": "mailpass2"})
+        check("reset password accepted", code == 200)
+        _, ml3 = req("POST", "/api/login", {"username": "mailuser", "password": "mailpass2", "id": "343434343", "uuid": "bWFpbA==", "type": "account"})
+        check("login with reset password", ml3.get("type") == "access_token", ml3)
+
+    print("== address-book recycle bin")
+    _, _ = req("POST", f"/api/ab/peer/add/{pg}", {"id": "444555666", "alias": "binme"}, token=TOKEN)
+    code, _ = req("DELETE", f"/api/ab/peer/{pg}", ["444555666"], token=TOKEN)
+    check("peer delete ok", code == 200)
+    _, bins = req("GET", f"/admin/api/ab-bin?ab={pg}", token=TOKEN)
+    bin_entry = next((b for b in (bins if isinstance(bins, list) else []) if b.get("peer_id") == "444555666"), None)
+    check("deleted peer in bin", bin_entry is not None and bin_entry.get("peer", {}).get("alias") == "binme", bins)
+    _, rr2 = req("POST", "/admin/api/ab-bin/restore", {"id": bin_entry.get("id")}, token=TOKEN)
+    check("bin restore ok", rr2.get("ok") is True, rr2)
+    _, peers = req("POST", f"/api/ab/peers?ab={pg}&pageSize=100", "", token=TOKEN)
+    check("restored peer visible again", any(x["id"] == "444555666" for x in peers.get("data", [])), peers)
+    _, _ = req("DELETE", f"/api/ab/peer/{pg}", ["444555666"], token=TOKEN)
+    code, _ = req("DELETE", f"/admin/api/ab-bin?ab={pg}", token=TOKEN)
+    _, bins = req("GET", f"/admin/api/ab-bin?ab={pg}", token=TOKEN)
+    check("bin cleared", bins == [], bins)
+
+    print("== only_admin_access_logs / geo relay / pubkey default")
+    _, _ = req("PUT", "/admin/api/settings", {"only_admin_access_logs": True}, token=TOKEN)
+    code, _ = req("GET", "/api/audit/conn?current=1&pageSize=10", token=bob_tok, expect=403)
+    check("only_admin_access_logs denies non-admin audit list", code == 403)
+    code, _ = req("GET", "/api/audit/conn?current=1&pageSize=10", token=TOKEN, expect=200)
+    check("admin can still read audit list", code == 200)
+    _, _ = req("PUT", "/admin/api/settings", {"only_admin_access_logs": False}, token=TOKEN)
+    _, _ = req("PUT", "/admin/api/settings", {"relay_rules": [{"cidr": "10.0.0.0/8", "relay": "relay-a.example:21117"}]}, token=TOKEN)
+    _, rl = req("POST", "/api/internal/hbbs/check", {"op": "relay", "ip": "10.1.2.3"})
+    check("geo relay rule matches cidr", rl.get("relay") == "relay-a.example:21117", rl)
+    _, rl2 = req("POST", "/api/internal/hbbs/check", {"op": "relay", "ip": "8.8.8.8"})
+    check("geo relay no match -> empty", rl2.get("relay") == "", rl2)
+    _, _ = req("PUT", "/admin/api/settings", {"relay_rules": []}, token=TOKEN)
+    _, _ = req("PUT", "/admin/api/settings", {"hbbs_public_key": "PUBKEY-FROM-HBBS"}, token=TOKEN)
+    _, cg2 = req("POST", "/admin/api/client-gen", {"server": "rd2.example.com"}, token=TOKEN)
+    check("client-gen uses hbbs_public_key default", "key = 'PUBKEY-FROM-HBBS'" in cg2.get("config_toml", ""), cg2)
+    _, sg2 = req("GET", "/admin/api/settings", token=TOKEN)
+    check("v0.3 settings exposed", "email_tfa_enabled" in sg2 and "only_admin_access_logs" in sg2 and "relay_rules" in sg2 and "notice" in sg2 and "hbbs_public_key" in sg2, sg2)
+
     print()
     if FAILS:
         print(f"FAILED: {len(FAILS)} checks")

@@ -44,6 +44,7 @@ pub async fn overview(State(pool): State<SqlitePool>, headers: HeaderMap) -> Api
         "audits_today": audits_today,
         "records_total": records_total,
         "ab_profiles_total": ab_total,
+        "notice": setting(&pool, "notice").await.unwrap_or_default(),
         "server_time": t,
     })))
 }
@@ -984,6 +985,11 @@ pub async fn settings_get(State(pool): State<SqlitePool>, headers: HeaderMap) ->
         "only_admin_access_unassigned": crate::model::setting_bool(&pool, "only_admin_access_unassigned", false).await,
         "id_change_support": crate::model::setting_bool(&pool, "id_change_support", true).await,
         "new_user_enforce_tfa": crate::model::setting_bool(&pool, "new_user_enforce_tfa", false).await,
+        "email_tfa_enabled": crate::model::setting_bool(&pool, "email_tfa_enabled", false).await,
+        "only_admin_access_logs": crate::model::setting_bool(&pool, "only_admin_access_logs", false).await,
+        "hbbs_public_key": setting(&pool, "hbbs_public_key").await.unwrap_or_default(),
+        "notice": setting(&pool, "notice").await.unwrap_or_default(),
+        "relay_rules": crate::model::json_setting(&pool, "relay_rules").await,
         "ldap": ldap,
         "smtp": smtp,
     })))
@@ -998,7 +1004,7 @@ pub async fn settings_put(
     let v = parse_body(&body);
     for key in [
         "site_name", "api_base_url", "max_peer_one_ab", "session_expire_hours", "audit_retention_days",
-        "internal_secret",
+        "internal_secret", "hbbs_public_key", "notice",
     ] {
         if let Some(val) = v.get(key) {
             let s = match val {
@@ -1012,6 +1018,7 @@ pub async fn settings_put(
     for key in [
         "deployment_required", "disable_new_device", "access_require_login",
         "only_admin_access_unassigned", "id_change_support", "new_user_enforce_tfa",
+        "email_tfa_enabled", "only_admin_access_logs",
     ] {
         if let Some(val) = v.get(key) {
             let on = match val {
@@ -1042,6 +1049,16 @@ pub async fn settings_put(
             obj["bind_password"] = json!(old.bind_password);
         }
         set_setting(&pool, "ldap", &obj.to_string()).await?;
+    }
+    if let Some(rules) = v.get("relay_rules") {
+        let parsed = match rules {
+            Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!([])),
+            other => other.clone(),
+        };
+        if !parsed.is_array() {
+            return Err(ApiError::bad("relay_rules must be an array of {cidr, relay}"));
+        }
+        set_setting(&pool, "relay_rules", &parsed.to_string()).await?;
     }
     audit_admin(&pool, &admin_user, "settings.update", json!({"keys": v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default()})).await;
     Ok(Json(json!({"ok": true})))
@@ -1218,7 +1235,10 @@ pub async fn client_gen(
         let a = sv(&v, "api_server").trim().to_string();
         if a.is_empty() { format!("http://{server}:21114") } else { a }
     };
-    let key = sv(&v, "key").trim().to_string();
+    let mut key = sv(&v, "key").trim().to_string();
+    if key.is_empty() {
+        key = setting(&pool, "hbbs_public_key").await.unwrap_or_default().trim().to_string();
+    }
     let site = setting(&pool, "site_name").await.unwrap_or_default();
     let mut opts = String::new();
     opts.push_str(&format!("custom-rendezvous-server = '{}'\n", server.replace('\'', "")));
@@ -1477,4 +1497,324 @@ pub async fn smtp_test(
         Ok(()) => Ok(Json(json!({"ok": true}))),
         Err(e) => Ok(Json(json!({"ok": false, "error": e}))),
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// User groups (user-group -> device-group access grants) + sessions + AB recycle bin
+// ---------------------------------------------------------------------------
+
+pub async fn user_groups(State(pool): State<SqlitePool>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    require_scope(&pool, &headers, "groups").await?;
+    let rows = sqlx::query("SELECT * FROM user_groups ORDER BY id").fetch_all(&pool).await?;
+    let mut data = Vec::new();
+    for r in rows {
+        let id: i64 = r.get("id");
+        let members = sqlx::query(
+            "SELECT m.user_id, COALESCE(u.name, '') AS user_name FROM user_group_members m LEFT JOIN users u ON u.id = m.user_id WHERE m.group_id = ? ORDER BY m.user_id",
+        )
+        .bind(id)
+        .fetch_all(&pool)
+        .await?;
+        let dgs = sqlx::query(
+            "SELECT g.device_group_id, COALESCE(d.name, '') AS name FROM user_group_device_groups g LEFT JOIN device_groups d ON d.id = g.device_group_id WHERE g.group_id = ? ORDER BY g.device_group_id",
+        )
+        .bind(id)
+        .fetch_all(&pool)
+        .await?;
+        data.push(json!({
+            "id": id,
+            "name": r.get::<String, _>("name"),
+            "note": r.get::<String, _>("note"),
+            "created_at": r.get::<i64, _>("created_at"),
+            "members": members.iter().map(|m| json!({"user_id": m.get::<i64, _>("user_id"), "user_name": m.get::<String, _>("user_name")})).collect::<Vec<_>>(),
+            "device_groups": dgs.iter().map(|g| json!({"device_group_id": g.get::<i64, _>("device_group_id"), "name": g.get::<String, _>("name")})).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(Json(json!(data)))
+}
+
+pub async fn user_group_create(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    body: String,
+) -> ApiResult<Json<Value>> {
+    let admin_user = require_scope(&pool, &headers, "groups").await?;
+    let v = parse_body(&body);
+    let name = sv(&v, "name").trim().to_string();
+    if name.is_empty() {
+        return Err(ApiError::bad("group name is empty"));
+    }
+    let res = sqlx::query("INSERT INTO user_groups (name, note, created_at) VALUES (?, ?, ?)")
+        .bind(&name)
+        .bind(sv(&v, "note"))
+        .bind(now())
+        .execute(&pool)
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("UNIQUE") {
+                ApiError::bad("group name already exists")
+            } else {
+                ApiError::from(e)
+            }
+        })?;
+    let id = res.last_insert_rowid();
+    audit_admin(&pool, &admin_user, "user_group.create", json!({"id": id, "name": name})).await;
+    Ok(Json(json!({"ok": true, "id": id})))
+}
+
+pub async fn user_group_update(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    body: String,
+) -> ApiResult<Json<Value>> {
+    require_scope(&pool, &headers, "groups").await?;
+    let v = parse_body(&body);
+    if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
+        sqlx::query("UPDATE user_groups SET name = ? WHERE id = ?").bind(name).bind(id).execute(&pool).await?;
+    }
+    if let Some(note) = v.get("note").and_then(|x| x.as_str()) {
+        sqlx::query("UPDATE user_groups SET note = ? WHERE id = ?").bind(note).bind(id).execute(&pool).await?;
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn user_group_delete(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let admin_user = require_scope(&pool, &headers, "groups").await?;
+    sqlx::query("DELETE FROM user_group_members WHERE group_id = ?").bind(id).execute(&pool).await?;
+    sqlx::query("DELETE FROM user_group_device_groups WHERE group_id = ?").bind(id).execute(&pool).await?;
+    sqlx::query("DELETE FROM user_groups WHERE id = ?").bind(id).execute(&pool).await?;
+    audit_admin(&pool, &admin_user, "user_group.delete", json!({"id": id})).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn user_group_add_member(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    body: String,
+) -> ApiResult<Json<Value>> {
+    require_scope(&pool, &headers, "groups").await?;
+    let v = parse_body(&body);
+    let user_id = si(&v, "user_id");
+    if user_id <= 0 {
+        return Err(ApiError::bad("user_id required"));
+    }
+    sqlx::query("INSERT OR IGNORE INTO user_group_members (group_id, user_id) VALUES (?, ?)")
+        .bind(id)
+        .bind(user_id)
+        .execute(&pool)
+        .await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn user_group_remove_member(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Path((id, user_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    require_scope(&pool, &headers, "groups").await?;
+    sqlx::query("DELETE FROM user_group_members WHERE group_id = ? AND user_id = ?")
+        .bind(id)
+        .bind(user_id)
+        .execute(&pool)
+        .await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn user_group_add_devgroup(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    body: String,
+) -> ApiResult<Json<Value>> {
+    require_scope(&pool, &headers, "groups").await?;
+    let v = parse_body(&body);
+    let dg = si(&v, "device_group_id");
+    if dg <= 0 {
+        return Err(ApiError::bad("device_group_id required"));
+    }
+    sqlx::query("INSERT OR IGNORE INTO user_group_device_groups (group_id, device_group_id) VALUES (?, ?)")
+        .bind(id)
+        .bind(dg)
+        .execute(&pool)
+        .await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn user_group_remove_devgroup(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Path((id, dg)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    require_scope(&pool, &headers, "groups").await?;
+    sqlx::query("DELETE FROM user_group_device_groups WHERE group_id = ? AND device_group_id = ?")
+        .bind(id)
+        .bind(dg)
+        .execute(&pool)
+        .await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+// ---- user sessions ----
+
+pub async fn user_sessions(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    require_scope(&pool, &headers, "users").await?;
+    let rows = sqlx::query(
+        "SELECT token_hash, device_id, created_at, last_used_at, expires_at FROM auth_tokens WHERE user_id = ? ORDER BY last_used_at DESC",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await?;
+    let t = now();
+    let data: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let hash: String = r.get("token_hash");
+            let expires_at: i64 = r.get("expires_at");
+            json!({
+                "key": &hash[..hash.len().min(12)],
+                "device_id": r.get::<String, _>("device_id"),
+                "created_at": r.get::<i64, _>("created_at"),
+                "last_used_at": r.get::<i64, _>("last_used_at"),
+                "expires_at": expires_at,
+                "expired": expires_at < t,
+            })
+        })
+        .collect();
+    Ok(Json(json!(data)))
+}
+
+pub async fn user_session_delete(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    body: String,
+) -> ApiResult<Json<Value>> {
+    let admin_user = require_scope(&pool, &headers, "users").await?;
+    let v = parse_body(&body);
+    let key = sv(&v, "key");
+    if key.len() < 6 {
+        return Err(ApiError::bad("key required"));
+    }
+    let res = sqlx::query("DELETE FROM auth_tokens WHERE user_id = ? AND token_hash LIKE ?")
+        .bind(id)
+        .bind(format!("{key}%"))
+        .execute(&pool)
+        .await?;
+    audit_admin(&pool, &admin_user, "user.session_delete", json!({"user_id": id, "removed": res.rows_affected()})).await;
+    Ok(Json(json!({"ok": true, "removed": res.rows_affected()})))
+}
+
+pub async fn user_logout_all(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let admin_user = require_scope(&pool, &headers, "users").await?;
+    let res = sqlx::query("DELETE FROM auth_tokens WHERE user_id = ?").bind(id).execute(&pool).await?;
+    audit_admin(&pool, &admin_user, "user.logout_all", json!({"user_id": id, "removed": res.rows_affected()})).await;
+    Ok(Json(json!({"ok": true, "removed": res.rows_affected()})))
+}
+
+// ---- address-book recycle bin ----
+
+pub async fn ab_bin_list(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    require_scope(&pool, &headers, "addressbooks").await?;
+    let ab = q.get("ab").cloned().unwrap_or_default();
+    let rows = if ab.is_empty() {
+        sqlx::query("SELECT * FROM ab_bin ORDER BY id DESC").fetch_all(&pool).await?
+    } else {
+        sqlx::query("SELECT * FROM ab_bin WHERE ab_guid = ? ORDER BY id DESC").bind(&ab).fetch_all(&pool).await?
+    };
+    let mut data = Vec::new();
+    for r in rows {
+        let data_str: String = r.get("data");
+        let d: Value = serde_json::from_str(&data_str).unwrap_or(Value::Null);
+        data.push(json!({
+            "id": r.get::<i64, _>("id"),
+            "ab_guid": r.get::<String, _>("ab_guid"),
+            "peer_id": r.get::<String, _>("peer_id"),
+            "deleted_at": r.get::<i64, _>("deleted_at"),
+            "peer": d,
+        }));
+    }
+    Ok(Json(json!(data)))
+}
+
+pub async fn ab_bin_restore(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    body: String,
+) -> ApiResult<Json<Value>> {
+    let admin_user = require_scope(&pool, &headers, "addressbooks").await?;
+    let v = parse_body(&body);
+    let id = si(&v, "id");
+    let row = sqlx::query("SELECT ab_guid, data FROM ab_bin WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("bin entry not found"))?;
+    let ab_guid: String = row.get("ab_guid");
+    let data_str: String = row.get("data");
+    let d: Value = serde_json::from_str(&data_str).unwrap_or_else(|_| json!({}));
+    let g = |k: &str| d.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    sqlx::query(
+        "INSERT OR REPLACE INTO ab_peers (ab_guid, id, hash, password, alias, note, username, hostname, platform, tags, force_always_relay, rdp_port, rdp_username, login_name, device_group_name, same_server, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&ab_guid)
+    .bind(g("id"))
+    .bind(g("hash"))
+    .bind(g("password"))
+    .bind(g("alias"))
+    .bind(g("note"))
+    .bind(g("username"))
+    .bind(g("hostname"))
+    .bind(g("platform"))
+    .bind({
+        let t = g("tags");
+        if t.is_empty() { "[]".to_string() } else { t }
+    })
+    .bind(g("force_always_relay"))
+    .bind(g("rdp_port"))
+    .bind(g("rdp_username"))
+    .bind(g("login_name"))
+    .bind(g("device_group_name"))
+    .bind(d.get("same_server").and_then(|x| x.as_i64()))
+    .bind(now())
+    .execute(&pool)
+    .await?;
+    sqlx::query("DELETE FROM ab_bin WHERE id = ?").bind(id).execute(&pool).await?;
+    audit_admin(&pool, &admin_user, "ab_bin.restore", json!({"id": id})).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn ab_bin_clear(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let admin_user = require_scope(&pool, &headers, "addressbooks").await?;
+    let ab = q.get("ab").cloned().unwrap_or_default();
+    if ab.is_empty() {
+        sqlx::query("DELETE FROM ab_bin").execute(&pool).await?;
+    } else {
+        sqlx::query("DELETE FROM ab_bin WHERE ab_guid = ?").bind(&ab).execute(&pool).await?;
+    }
+    audit_admin(&pool, &admin_user, "ab_bin.clear", json!({"ab": ab})).await;
+    Ok(Json(json!({"ok": true})))
 }

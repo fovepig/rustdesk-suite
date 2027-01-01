@@ -199,6 +199,36 @@ CREATE TABLE IF NOT EXISTS invites (
   used INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS user_groups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  note TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS user_group_members (
+  group_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  PRIMARY KEY (group_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS user_group_device_groups (
+  group_id INTEGER NOT NULL,
+  device_group_id INTEGER NOT NULL,
+  PRIMARY KEY (group_id, device_group_id)
+);
+CREATE TABLE IF NOT EXISTS email_codes (
+  secret TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  code TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS ab_bin (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ab_guid TEXT NOT NULL,
+  peer_id TEXT NOT NULL,
+  data TEXT NOT NULL,
+  deleted_by INTEGER,
+  deleted_at INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS records (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL UNIQUE,

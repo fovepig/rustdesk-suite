@@ -319,6 +319,12 @@ pub async fn audit_list(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
     let user = auth_user(&pool, &headers).await?;
+    if !user.is_admin
+        && !crate::auth::has_scope(&pool, &user, "audits").await
+        && crate::model::setting_bool(&pool, "only_admin_access_logs", false).await
+    {
+        return Err(ApiError::forbidden("Access denied"));
+    }
     let (_c, page_size, offset) = crate::util::page_bounds(&q);
     let kind = if typ == "conn/active" { "conn".to_string() } else { typ };
     let (total, rows) = if user.is_admin {

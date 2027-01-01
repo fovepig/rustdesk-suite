@@ -31,7 +31,7 @@ pro/
 │   ├── totp.rs        RFC 6238 TOTP（HMAC-SHA1，30s，6 位）
 │   └── util.rs        JSON 提取、分页、ApiError
 ├── web/               内置 Web 控制台（纯 HTML/CSS/JS，include_str! 打进二进制；含公开 /invite 设密页）
-├── tests/smoke_test.py  端到端冒烟测试（覆盖全部客户端契约 + 控制台 API + 角色/内部网关/邀请/备用码，110+ 断言）
+├── tests/smoke_test.py  端到端冒烟测试（客户端契约 + 控制台 API + 角色/网关/邀请/备用码/用户分组/会话/内置 SMTP sink，140+ 断言）
 └── Cargo.toml
 ```
 
@@ -51,15 +51,17 @@ pro/
 | LDAP 登录 | ✅ | ✅ | ldap:// 搜索+bind，登录时回退并自动建本地用户 |
 | SMTP 配置 + 测试发信 | ✅ | ✅ | 设置页 SMTP（starttls/tls/none）+ 测试邮件 |
 | 用户邀请（一次性设密链接 + 邮件） | ✅ | ✅ | 控制台「邀请」生成 7 天一次性链接；配 SMTP 可发信；公开 /invite 页面设密 |
-| 邮件验证码 TFA / 找回密码邮件 | ✅ | ❌ | TOTP + 备用码 + 控制台重置替代 |
+| 邮箱验证码二次验证（EMAIL_TFA_ENABLED） | ✅ | ✅ | 未启 TOTP 的用户登录时发 6 位码邮件，二步 email_code 校验 |
+| 找回密码（邮件一次性链接） | ✅ | ✅ | 登录页「忘记密码」→ /api/password/reset-request → /invite 设密页 |
 | 地址簿：个人地址簿（多地址簿 API） | ✅ | ✅ | `/api/ab/personal` `/peers` `/tags/{guid}` 等全套 |
 | 地址簿：标签/颜色/重命名/删除传播 | ✅ | ✅ | — |
 | 地址簿：共享地址簿 + 授权（只读/读写/完全控制） | ✅ | ✅ | 控制台管理 profiles/grants/peers |
 | 地址簿：旧版单地址簿兼容（老 Sciter 客户端） | ✅ | ✅ | `GET/POST /api/ab`、`POST /api/ab/get`（双重转义格式） |
-| 地址簿：回收站 / 规则 | ✅ | ❌ | — |
+| 地址簿：回收站（删除可恢复/清空） | ✅ | ✅ | 删除进 ab_bin；控制台回收站列表/恢复/清空 |
+| 地址簿：访问规则 | ✅ | ❌ | 用共享授权/角色近似 |
 | 设备管理（在线状态/主机名/系统/用户/备注） | ✅ | ✅ | 心跳 60s 在线窗口；sysinfo 上报 |
 | 设备分组 | ✅ | ✅ | 控制台 CRUD + 分组绑定策略 |
-| 用户分组 | ✅ | ❌ | 用角色+设备组近似 |
+| 用户分组（→ 设备组授权） | ✅ | ✅ | 成员 + 关联设备组 = 追加访问授权（hbbs 联动 punch 检查中生效） |
 | 设备部署 `/api/devices/deploy`（API 令牌） | ✅ | ✅ | `OK/INVALID_INPUT/ID_TAKEN` |
 | 设备分配 `--assign`（API 令牌 → cli 端点） | ✅ | ✅ | user/strategy/group/note/地址簿 preset 全部支持 |
 | 策略（安全设置同步） | ✅ | ✅ | 心跳下发 `config_options`；设备→用户→分组优先级；`modified_at` 变更检测 |
@@ -72,13 +74,16 @@ pro/
 | 会话录像上传 `/api/record` | ✅ | ✅ | new/part/tail/remove；控制台列表/下载/删除 |
 | 服务器 API 令牌（Tokens） | ✅ | ✅ | 控制台生成 `rdpro_...`、哈希存储 |
 | 自定义客户端生成器 | ✅ | ⚠️ 等价实现 | 生成 `RustDesk2.toml` + Win/mac/Linux 一键配置脚本（代替云构建签名安装包） |
-| 多中继/中继地理择优（geo） | ✅ | ❌ | 由 hbbs `-r` 多中继轮询承担 |
-| 服务器密钥对管理页面 | ✅ | ❌ | hbbs 的 `id_ed25519.pub` 直接填客户端 |
+| 多中继/中继 geo 规则（CIDR→中继） | ✅ | ✅ 基础 | `relay_rules` 设置；hbbs 打洞/RelayResponse 时按客户端 IP 覆盖中继（hbr 多中继+IP 规则，代替官方 GeoIP 库） |
+| 服务器公钥展示 / 生成器默认 Key | ✅ | ✅ 基础 | `hbbs_public_key` 设置；客户端生成器未填 Key 时默认使用 |
+| 用户登录会话管理（列表/单删/全部下线） | ✅ | ✅ | 控制台用户页「会话」 |
 | 角色权限（admin-roles / control-roles） | ✅ | ✅ 基础 | 管理员角色=控制台 scope 集（12 种，导航自动裁剪）；控制角色=设备组白名单（hbbs 联动执行）；主管理员=全权 |
 | 访问控制开关（hbbs 联动） | ✅ | ✅ | DEPLOYMENT_REQUIRED / DISABLE_NEW_DEVICE / ACCESS_REQUIRE_LOGIN / ONLY_ADMIN_ACCESS_UNASSIGNED / ID_CHANGE_SUPPORT（见下节） |
 | 团队（team） | ✅ | ❌ | — |
-| 站点公告/自定义客户端版本管理 | ✅ | ❌ | — |
-| Web 控制台 | ✅ 27 页 | ✅ 11 页 | 概览/设备/用户/角色/分组/策略/共享地址簿/审计/会话记录/客户端生成/设置（按角色 scope 裁剪导航） |
+| 站点公告 | ✅ | ✅ | `notice` 设置，控制台概览顶部横幅 |
+| 审计日志仅管理员可见（ONLY_ADMIN_ACCESS_LOGS） | ✅ | ✅ | 开启后非管理员/非审计角色调审计列表接口 403 |
+| 自定义客户端版本管理 | ✅ | ❌ | — |
+| Web 控制台 | ✅ 27 页 | ✅ 12 页 | 概览/设备/用户/角色/设备分组/用户分组/策略/共享地址簿/审计/会话记录/客户端生成/设置（按角色 scope 裁剪导航） |
 
 > 客户端契约完整度：`tests/smoke_test.py` 覆盖登录(+2FA)、currentUser、全部地址簿端点、
 > sysinfo、heartbeat(+策略/断开)、audit 全套、可访问面板、deploy/cli、record、settings、
@@ -97,7 +102,10 @@ pro/
 | `id_change_support` | 允许 RegisterPk.old_id→新 ID 迁移设备记录（控制台归属/分组随之迁移） |
 | `access_require_login` | PunchHoleRequest：主控设备必须已在 pro 绑定账号，否则拒绝（other_failure 提示） |
 | `only_admin_access_unassigned` | 目标设备未分配用户时，仅主控账号是主管理员才允许连接 |
-| 控制角色 | 主控账号绑定控制角色且 `all_groups=false` 时，仅允许连接自己设备或角色白名单设备组内的设备 |
+| 控制角色 | 主控账号绑定控制角色且 `all_groups=false` 时，仅允许连接自己设备、角色白名单设备组、或用户分组授权的设备组内的设备 |
+| `relay_rules`（geo） | PunchHole/RelayResponse 时按客户端 IP（CIDR 首匹配）把中继替换为规则指定的 relay |
+
+审计侧：`only_admin_access_logs` 开启后非管理员账号请求 `/api/audit/*` 列表返回 403。
 
 未设置 `PRO_API_URL` 时 hbbs 行为与上游完全一致（fail-open：pro 不可达时放行并记日志）。
 `tools/hbbs_gate_test.py` 用原始 protobuf UDP 报文对打过补丁的 hbbs 做端到端验证。

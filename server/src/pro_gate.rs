@@ -98,3 +98,24 @@ pub async fn punch_denied(from_id: &str, to_id: &str) -> Option<String> {
         None => None,
     }
 }
+
+/// Geo relay selection: ask the control plane for a relay override for this client IP
+/// (relay_rules [{cidr, relay}]). Returns None when no rule matches.
+pub async fn choose_relay(ip: &str, default_relay: &str) -> Option<String> {
+    if api_url().is_none() {
+        return None;
+    }
+    let _ = default_relay;
+    let body = serde_json::json!({"ip": ip});
+    match call("relay", body).await {
+        Some(v) => {
+            let r = v.get("relay").and_then(|x| x.as_str()).unwrap_or("");
+            if r.is_empty() {
+                None
+            } else {
+                Some(r.to_string())
+            }
+        }
+        None => None,
+    }
+}

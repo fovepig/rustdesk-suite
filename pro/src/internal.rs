@@ -46,6 +46,7 @@ pub async fn hbbs_check(
     match sv(&v, "op").as_str() {
         "register_pk" => register_pk_check(&pool, &v).await,
         "punch" => punch_check(&pool, &v).await,
+        "relay" => relay_check(&pool, &v).await,
         _ => Ok(Json(json!({"result": "ok"}))),
     }
 }
@@ -121,6 +122,16 @@ async fn punch_check(pool: &SqlitePool, v: &Value) -> ApiResult<Json<Value>> {
         Some(uid) => user_by_id(pool, uid).await?,
         None => None,
     };
+    // Device-group grants through user groups (additive permission for the controller's account).
+    let mut granted_gids: Vec<i64> = Vec::new();
+    if let Some(u) = &from_user {
+        granted_gids = sqlx::query_scalar(
+            "SELECT g.device_group_id FROM user_group_members m JOIN user_group_device_groups g ON g.group_id = m.group_id WHERE m.user_id = ?",
+        )
+        .bind(u.id)
+        .fetch_all(pool)
+        .await?;
+    }
 
     if access_require_login && from_user.is_none() {
         return Ok(Json(json!({"result": "deny", "reason": "Access requires login: the controlling device must be signed in to an account"})));
@@ -150,7 +161,8 @@ async fn punch_check(pool: &SqlitePool, v: &Value) -> ApiResult<Json<Value>> {
                         .unwrap_or_default();
                     let own_device = target.user_id == Some(u.id);
                     let in_group = target.device_group_id.map(|g| groups.contains(&g)).unwrap_or(false);
-                    if !all_groups && !own_device && !in_group {
+                    let granted = target.device_group_id.map(|g| granted_gids.contains(&g)).unwrap_or(false);
+                    if !all_groups && !own_device && !in_group && !granted {
                         return Ok(Json(json!({"result": "deny", "reason": "Device group is not permitted for your control role"})));
                     }
                 }
@@ -158,4 +170,41 @@ async fn punch_check(pool: &SqlitePool, v: &Value) -> ApiResult<Json<Value>> {
         }
     }
     Ok(Json(json!({"result": "ok"})))
+}
+
+/// IPv4 CIDR match used by the geo relay rules.
+fn ip_in_cidr(ip: &str, cidr: &str) -> bool {
+    let (base, bits) = match cidr.split_once('/') {
+        Some(x) => x,
+        None => (cidr, "32"),
+    };
+    let bits: u32 = bits.parse().unwrap_or(32);
+    let (Ok(ip), Ok(base)) = (ip.parse::<std::net::Ipv4Addr>(), base.parse::<std::net::Ipv4Addr>()) else {
+        return false;
+    };
+    if bits == 0 {
+        return true;
+    }
+    if bits > 32 {
+        return false;
+    }
+    let mask = u32::MAX << (32 - bits);
+    (u32::from(ip) & mask) == (u32::from(base) & mask)
+}
+
+/// op=relay: pick a relay server for the client IP from the `relay_rules` setting
+/// ([{cidr, relay}], first match wins). Empty relay = no override (hbbs default).
+async fn relay_check(pool: &SqlitePool, v: &Value) -> ApiResult<Json<Value>> {
+    let ip = sv(v, "ip");
+    let rules = crate::model::json_setting(pool, "relay_rules").await;
+    if let Some(arr) = rules.as_array() {
+        for r in arr {
+            let cidr = r.get("cidr").and_then(|x| x.as_str()).unwrap_or("");
+            let relay = r.get("relay").and_then(|x| x.as_str()).unwrap_or("");
+            if !cidr.is_empty() && !relay.is_empty() && ip_in_cidr(&ip, cidr) {
+                return Ok(Json(json!({"relay": relay})));
+            }
+        }
+    }
+    Ok(Json(json!({"relay": ""})))
 }

@@ -124,6 +124,42 @@ pub async fn login(State(pool): State<SqlitePool>, body: String) -> ApiResult<Re
         }))
         .into_response());
     }
+    if crate::model::setting_bool(&pool, "email_tfa_enabled", false).await
+        && !user.email.is_empty()
+        && user.third_auth_type.is_empty()
+    {
+        // E-mail verification code (email_check flow): send a 6-digit code, wait for step 2.
+        let secret = rand_token(16);
+        let code = format!("{:06}", rand::random::<u32>() % 1_000_000);
+        sqlx::query("INSERT OR REPLACE INTO email_codes (secret, user_id, code, created_at) VALUES (?, ?, ?, ?)")
+            .bind(&secret)
+            .bind(user.id)
+            .bind(&code)
+            .bind(now())
+            .execute(&pool)
+            .await?;
+        let site = setting(&pool, "site_name").await.unwrap_or_default();
+        let subject = format!("[{}] 登录验证码", if site.is_empty() { "RustDesk" } else { &site });
+        let text = format!("你好 {},\n\n你的登录验证码是：{}\n10 分钟内有效。\n", user.name, code);
+        if let Err(e) = crate::smtp::send(&pool, &user.email, &subject, &text).await {
+            log::warn!("email tfa send failed: {e}");
+            return Err(ApiError::bad("Failed to send verification email"));
+        }
+        return Ok(Json(json!({
+            "access_token": Value::Null,
+            "type": "email_check",
+            "tfa_type": "",
+            "secret": secret,
+            "user": {
+                "name": user.name,
+                "display_name": user.display_name,
+                "email": user.email,
+                "status": user.status,
+                "info": {},
+            }
+        }))
+        .into_response());
+    }
     finish_login(&pool, &mut user, &v).await
 }
 
@@ -134,6 +170,29 @@ async fn login_second_step(pool: &SqlitePool, v: Value) -> ApiResult<Response> {
         let c = sv(&v, "tfaCode");
         if c.is_empty() { sv(&v, "verificationCode") } else { c }
     };
+    // E-mail verification code flow (password verified on step 1, code mailed to the user).
+    if let Some((user_id, expected, created_at)) = sqlx::query_as::<_, (i64, String, i64)>(
+        "SELECT user_id, code, created_at FROM email_codes WHERE secret = ?",
+    )
+    .bind(&secret)
+    .fetch_optional(pool)
+    .await?
+    {
+        if now() - created_at > 600 {
+            return Err(ApiError::bad("Verification expired, please retry"));
+        }
+        let mut user = user_by_id(pool, user_id)
+            .await?
+            .ok_or_else(|| ApiError::bad("User not exist"))?;
+        if code.trim() != expected {
+            return Err(ApiError::bad("Wrong code"));
+        }
+        sqlx::query("DELETE FROM email_codes WHERE secret = ?").bind(&secret).execute(pool).await?;
+        if user.status == 0 {
+            return Err(ApiError::bad("Account is disabled"));
+        }
+        return finish_login(pool, &mut user, &v).await;
+    }
     let Some((user_id, created_at)) = sqlx::query_as::<_, (i64, i64)>(
         "SELECT user_id, created_at FROM tfa_pending WHERE secret = ?",
     )
@@ -327,5 +386,38 @@ pub async fn invite_accept(State(pool): State<SqlitePool>, body: String) -> ApiR
         .await?;
     let th = crate::util::sha256_hex(token.as_bytes());
     sqlx::query("UPDATE invites SET used = 1 WHERE token_hash = ?").bind(&th).execute(&pool).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// POST /api/password/reset-request {email} — e-mails a one-time set-password link.
+/// Always returns ok (no account enumeration).
+pub async fn password_reset_request(State(pool): State<SqlitePool>, body: String) -> ApiResult<Json<Value>> {
+    let v = parse_body(&body);
+    let email = sv(&v, "email").trim().to_string();
+    if !email.is_empty() {
+        if let Some(user) = user_by_name(&pool, &email).await? {
+            if !user.email.is_empty() && user.email.eq_ignore_ascii_case(&email) {
+                let token = crate::util::rand_token(24);
+                let hash = crate::util::sha256_hex(token.as_bytes());
+                let t = now();
+                let _ = sqlx::query(
+                    "INSERT INTO invites (token_hash, user_id, email, expires_at, used, created_at) VALUES (?, ?, ?, ?, 0, ?)",
+                )
+                .bind(&hash)
+                .bind(user.id)
+                .bind(&user.email)
+                .bind(t + 3600)
+                .bind(t)
+                .execute(&pool)
+                .await;
+                let base = setting(&pool, "api_base_url").await.unwrap_or_default().trim_end_matches('/').to_string();
+                let url = format!("{base}/invite?token={token}");
+                let site = setting(&pool, "site_name").await.unwrap_or_default();
+                let subject = format!("[{}] 重置密码", if site.is_empty() { "RustDesk" } else { &site });
+                let text = format!("你好 {},\n\n点击下面的链接设置新密码（1 小时内有效）：\n{}\n", user.name, url);
+                let _ = crate::smtp::send(&pool, &user.email, &subject, &text).await;
+            }
+        }
+    }
     Ok(Json(json!({"ok": true})))
 }
