@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  pro:
+    name: rustdesk-pro build + E2E smoke
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pro
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pro
+      - name: Build (release)
+        run: cargo build --locked --release
+      - name: E2E smoke test
+        run: |
+          rm -rf /tmp/ci-pro-data && mkdir -p /tmp/ci-pro-data
+          PRO_PORT=21114 PRO_HOST=127.0.0.1 ./target/release/rustdesk-pro --data /tmp/ci-pro-data > /tmp/pro.log 2>&1 &
+          for i in $(seq 1 60); do
+            curl -sf http://127.0.0.1:21114/api/health > /dev/null && break
+            sleep 0.5
+          done
+          python3 tests/smoke_test.py http://127.0.0.1:21114
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-pro-linux-amd64
+          path: pro/target/release/rustdesk-pro
+
+  server:
+    name: rustdesk-server build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - name: Build (release)
+        run: cargo build --locked --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-server-linux-amd64
+          path: |
+            server/target/release/hbbs
+            server/target/release/hbbr
+            server/target/release/rustdesk-utils
+
+  release:
+    name: GitHub Release (tag only)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ pro, server ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rustdesk-pro-linux-amd64
+          path: dist/pro
+      - uses: actions/download-artifact@v4
+        with:
+          name: rustdesk-server-linux-amd64
+          path: dist/server
+      - name: Package
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          tar -C dist/pro -czf "rustdesk-pro-${V}-linux-amd64.tar.gz" rustdesk-pro
+          tar -C dist/server -czf "rustdesk-server-patched-${V}-linux-amd64.tar.gz" hbbs hbbr rustdesk-utils
+          if [ -f "RELEASE_NOTES_${GITHUB_REF_NAME}.md" ]; then
+            cp "RELEASE_NOTES_${GITHUB_REF_NAME}.md" release_body.md
+          else
+            echo "" > release_body.md
+          fi
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          body_path: release_body.md
+          files: |
+            rustdesk-pro-*-linux-amd64.tar.gz
+            rustdesk-server-patched-*-linux-amd64.tar.gz
+          fail_on_unmatched_files: true
