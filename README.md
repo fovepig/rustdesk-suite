@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | [`client/`](client/) | RustDesk 桌面/移动客户端（Rust 核心 + Flutter UI + scrap 采集/编解码） | [rustdesk/rustdesk](https://github.com/rustdesk/rustdesk) | v1.5.5, 2026-12-31 (087d754) |
 | [`server/`](server/) | 开源服务端：hbbs（ID/信令）、hbbr（中继）、rustdesk-utils | [rustdesk/rustdesk-server](https://github.com/rustdesk/rustdesk-server) | v1.1.17, 2026-12-29 (27dc6db) |
-| [`pro/`](pro/) | **自研 Pro 控制面**：REST API(21114) + Web 控制台 + 官方 WebUI 兼容层 + 地址簿/用户/分组/审计/OIDC/LDAP/客户端生成 | 本项目原创（AGPL-3.0） | v0.9.1 |
+| [`pro/`](pro/) | **自研 Pro 控制面**：REST API(21114) + Web 控制台 + 官方 WebUI 兼容层 + 地址簿/用户/分组/审计/OIDC/LDAP/客户端生成 | 本项目原创（AGPL-3.0） | v0.9.2 |
 | `deploy/` | Dockerfile + docker-compose 一键部署（hbbs + hbbr + pro） | 本项目 | — |
 | `scripts/` | 上游同步脚本、构建脚本 | 本项目 | — |
 

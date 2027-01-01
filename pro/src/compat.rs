@@ -82,16 +82,55 @@ pub fn webui_present() -> bool {
 // static hosting of the official WebUI (data/webui -> /static/*)
 // ---------------------------------------------------------------------------
 
+/// The official console's "new version available" check looks up
+/// `rustdesk/rustdesk-server-pro/releases/latest` on GitHub from the admin's browser.
+/// While serving the official JS bundle we swap that repo slug for our own repository
+/// (`PRO_UPDATE_REPO`, default `fovepig/rustdesk-suite`), so the update hint (and its
+/// link) points at our releases. The files in data/webui stay untouched on disk.
+const OFFICIAL_UPDATE_SLUG: &[u8] = b"rustdesk/rustdesk-server-pro/releases/latest";
+
+fn update_repo() -> String {
+    std::env::var("PRO_UPDATE_REPO")
+        .ok()
+        .map(|s| s.trim().trim_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "fovepig/rustdesk-suite".to_string())
+}
+
+fn rewrite_update_check(bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() < OFFICIAL_UPDATE_SLUG.len()
+        || !bytes.windows(OFFICIAL_UPDATE_SLUG.len()).any(|w| w == OFFICIAL_UPDATE_SLUG)
+    {
+        return bytes;
+    }
+    let target = format!("{}/releases/latest", update_repo()).into_bytes();
+    let mut out = Vec::with_capacity(bytes.len() + 64);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(OFFICIAL_UPDATE_SLUG) {
+            out.extend_from_slice(&target);
+            i += OFFICIAL_UPDATE_SLUG.len();
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 pub async fn static_asset(Path(path): Path<String>) -> Response {
     if path.contains("..") || path.starts_with('/') || path.contains('\\') {
         return StatusCode::NOT_FOUND.into_response();
     }
     let full = crate::util::webui_dir().join(&path);
-    let bytes = match tokio::fs::read(&full).await {
+    let mut bytes = match tokio::fs::read(&full).await {
         Ok(b) => b,
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
     let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "js" | "mjs") {
+        bytes = rewrite_update_check(bytes);
+    }
     let ct = match ext.as_str() {
         "js" | "mjs" => "application/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",

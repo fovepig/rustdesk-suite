@@ -151,6 +151,10 @@ tar xzf rustdesk-server-linux-amd64.tar.gz --strip-components=2 -C data/webui am
     其他任意值 → `license.status_text = "Your license is invalid."`（官方 locale 键，中文界面"许可证无效"）。
   - `POST /api/initialState` 的 `version` 固定上报 `1.8.8`（与所托管官方控制台同版，
     不出现"新版本可用"提示与版本指纹差异）。
+  - 版本更新检测指向本仓库：官方控制台欢迎页在浏览器直连
+    `api.github.com/repos/rustdesk/rustdesk-server-pro/releases/latest`；`/static/*.js` 出站时
+    把该仓库 slug 替换为 `fovepig/rustdesk-suite`（环境变量 `PRO_UPDATE_REPO` 可覆盖，
+    格式 `owner/name`），更新提示与链接只指向本项目 releases；`data/webui/` 磁盘文件不改。
   - 官方 admin 角色 `permissions` 为 `module<<8|level` 数组，原样存取并换算成本控制台 scope
     （users/devices/groups/audits/strategies/clientgen/roles）；control 角色 `info:{proto:[..]}`
     原样回显、`status` 0/1 可启停。
