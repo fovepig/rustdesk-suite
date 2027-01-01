@@ -79,15 +79,6 @@ fn truthy(v: &str) -> bool {
     matches!(v.trim().to_ascii_uppercase().as_str(), "TRUE" | "Y" | "YES" | "1" | "ON")
 }
 
-fn fmt_ts(ts: i64) -> String {
-    if ts <= 0 {
-        return String::new();
-    }
-    chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0)
-        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
-        .unwrap_or_default()
-}
-
 pub fn webui_present() -> bool {
     crate::util::webui_dir().join("index.html").is_file()
 }
@@ -476,22 +467,44 @@ pub async fn notices() -> Response {
 // audits (plural console endpoints)
 // ---------------------------------------------------------------------------
 
-fn audit_console_json(r: &sqlx::sqlite::SqliteRow) -> Value {
-    let data_str: String = r.get("data");
-    let data: Value = serde_json::from_str(&data_str).unwrap_or(Value::Null);
-    let detail = data.get("detail").cloned().unwrap_or(Value::Null);
-    let admin = data.get("admin").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    json!({
-        "guid": r.get::<String, _>("guid"),
-        "created_at": fmt_ts(r.get::<i64, _>("ts")),
-        "time": r.get::<i64, _>("ts"),
-        "operator": admin,
-        "action": r.get::<String, _>("action"),
-        "note": r.get::<String, _>("note"),
-        "detail": detail,
-    })
+/// Official console-audit (typ 0..5, iop 1..38) codes for our console action names.
+fn console_audit_typ_iop(action: &str) -> (i64, i64) {
+    match action {
+        "group.create" | "user_group.create" => (0, 1),
+        "group.update" => (0, 10),
+        "group.delete" | "user_group.delete" => (0, 4),
+        "user.create" | "invite.create" => (1, 2),
+        "user.update" => (1, 11),
+        "user.delete" => (1, 13),
+        "user.tfa_backup_codes" => (1, 23),
+        "user.session_delete" | "user.logout_all" => (1, 27),
+        "device.update" => (2, 12),
+        "device.delete" => (2, 14),
+        "custom_client.create" => (2, 1),
+        "custom_client.update" => (2, 10),
+        "custom_client.delete" => (2, 4),
+        "ab_profile.create" | "ab_profile.update" | "ab_bin.restore" => (3, 15),
+        "ab_profile.delete" | "ab_bin.clear" => (3, 16),
+        "role.create" => (4, 29),
+        "role.update" => (4, 31),
+        "role.delete" => (4, 30),
+        _ => (0, 10),
+    }
 }
 
+async fn device_name_map(pool: &SqlitePool) -> HashMap<String, String> {
+    sqlx::query("SELECT id, hostname FROM devices")
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| (r.get::<String, _>("id"), r.get::<String, _>("hostname")))
+        .collect()
+}
+
+/// Official console audit pages expect: created_at as unix **seconds** (they do
+/// `new Date(created_at * 1000)`), `info` as a JSON **string**, numeric enum fields
+/// (conn_type / typ / iop), one row per connection session (new + close merged).
 async fn audits_page(
     pool: &SqlitePool,
     kind: &str,
@@ -499,67 +512,147 @@ async fn audits_page(
 ) -> Json<Value> {
     let current: i64 = q.get("current").and_then(|x| x.parse().ok()).filter(|n| *n >= 1).unwrap_or(1);
     let page_size: i64 = q.get("pageSize").and_then(|x| x.parse().ok()).filter(|n| *n >= 1).unwrap_or(10).min(1000);
-    let offset = (current - 1) * page_size;
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audits WHERE kind = ?")
+    let rows = sqlx::query("SELECT * FROM audits WHERE kind = ? ORDER BY id ASC")
         .bind(kind)
-        .fetch_one(pool)
-        .await
-        .unwrap_or(0);
-    let rows = sqlx::query("SELECT * FROM audits WHERE kind = ? ORDER BY id DESC LIMIT ? OFFSET ?")
-        .bind(kind)
-        .bind(page_size)
-        .bind(offset)
         .fetch_all(pool)
         .await
         .unwrap_or_default();
-    let mut data = Vec::new();
-    for r in rows {
-        let ts: i64 = r.get("ts");
-        let data_str: String = r.get("data");
-        let raw: Value = serde_json::from_str(&data_str).unwrap_or(Value::Null);
-        let item = match kind {
-            "console" => audit_console_json(&r),
-            "conn" => {
-                let action: String = r.get("action");
-                json!({
-                    "guid": r.get::<String, _>("guid"),
-                    "created_at": fmt_ts(ts),
-                    "time": ts,
-                    "device": r.get::<String, _>("device_id"),
-                    "remote": r.get::<String, _>("peer_id"),
-                    "remote_device_name": r.get::<String, _>("peer_name"),
-                    "controller_user": "",
-                    "conn_type": r.get::<String, _>("action"),
-                    "typ": r.get::<i64, _>("typ"),
-                    "note": r.get::<String, _>("note"),
-                    "end_time": if r.get::<i64, _>("ended") != 0 { json!(fmt_ts(ts)) } else { Value::Null },
-                    "raw": raw,
-                    "_action": action,
-                })
+    let names = device_name_map(pool).await;
+    let name_of = |id: &str| names.get(id).cloned().unwrap_or_default();
+    let mut items: Vec<Value> = Vec::new();
+    if kind == "conn" {
+        // Our ingest stores one "new" row (enriched in place by the "auth" event) plus a
+        // separate "close" row sharing the guid — build one official item per session.
+        let mut idx: HashMap<String, usize> = HashMap::new();
+        for r in rows.iter() {
+            let guid: String = r.get("guid");
+            let ts: i64 = r.get("ts");
+            let action: String = r.get("action");
+            let note: String = r.get("note");
+            let data_str: String = r.get("data");
+            let data: Value = serde_json::from_str(&data_str).unwrap_or(Value::Null);
+            if action == "close" {
+                if let Some(&i) = idx.get(&guid) {
+                    items[i]["end_time"] = json!(ts);
+                }
+                continue;
             }
-            "file" => json!({
-                "guid": r.get::<String, _>("guid"),
-                "created_at": fmt_ts(ts),
-                "time": ts,
-                "device": r.get::<String, _>("device_id"),
-                "remote": r.get::<String, _>("peer_id"),
-                "remote_device_name": "",
+            if let Some(&i) = idx.get(&guid) {
+                // later events for the same session: only fill in what is still missing
+                let it = &mut items[i];
+                if it["remote"].as_str().unwrap_or("").is_empty() {
+                    let dev: String = r.get("device_id");
+                    it["remote"] = json!(dev);
+                    it["remote_device_name"] = json!(name_of(&dev));
+                }
+                if it["local"].as_str().unwrap_or("").is_empty() {
+                    let peer: String = r.get("peer_id");
+                    if !peer.is_empty() {
+                        it["local"] = json!(peer);
+                    }
+                }
+                continue;
+            }
+            let device_id: String = r.get("device_id");
+            let peer_id: String = r.get("peer_id");
+            let typ: i64 = r.get("typ");
+            let primary_auth = data.get("primary_auth").and_then(|x| x.as_i64()).unwrap_or(0);
+            let two_factor = data.get("two_factor").and_then(|x| x.as_i64()).unwrap_or(0);
+            let mut info = data.clone();
+            if let Some(o) = info.as_object_mut() {
+                if !o.contains_key("ip") {
+                    let ip: String = r.get("ip");
+                    if !ip.is_empty() {
+                        o.insert("ip".into(), json!(ip));
+                    }
+                }
+            }
+            idx.insert(guid.clone(), items.len());
+            items.push(json!({
+                "guid": guid,
+                "conn_type": typ,
+                "type": typ,
+                "remote": device_id,
+                "remote_device_name": name_of(&device_id),
+                "local": peer_id,
                 "controller_user": "",
-                "typ": r.get::<i64, _>("typ"),
-                "raw": raw,
-            }),
-            _ => json!({
-                "guid": r.get::<String, _>("guid"),
-                "created_at": fmt_ts(ts),
-                "time": ts,
-                "device": r.get::<String, _>("device_id"),
-                "typ": r.get::<i64, _>("typ"),
-                "raw": raw,
-            }),
-        };
-        data.push(item);
+                "created_at": ts,
+                "end_time": Value::Null,
+                "primary_auth": primary_auth,
+                "two_factor": two_factor,
+                "note": note,
+                "info": info.to_string(),
+            }));
+        }
+    } else {
+        for r in rows.iter() {
+            let guid: String = r.get("guid");
+            let ts: i64 = r.get("ts");
+            let typ: i64 = r.get("typ");
+            let device_id: String = r.get("device_id");
+            let peer_id: String = r.get("peer_id");
+            let note: String = r.get("note");
+            let data_str: String = r.get("data");
+            let data: Value = serde_json::from_str(&data_str).unwrap_or(Value::Null);
+            let item = match kind {
+                "console" => {
+                    let action: String = r.get("action");
+                    let (ctyp, iop) = console_audit_typ_iop(&action);
+                    let operator = data.get("admin").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let detail = data.get("detail").cloned().unwrap_or_else(|| json!({}));
+                    json!({
+                        "guid": guid,
+                        "typ": ctyp,
+                        "operator": operator,
+                        "iop": iop,
+                        "created_at": ts,
+                        "info": detail.to_string(),
+                        "action": action,
+                        "note": note,
+                    })
+                }
+                "file" => {
+                    let path = data.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    json!({
+                        "guid": guid,
+                        "created_at": ts,
+                        "type": typ,
+                        "typ": typ,
+                        "remote": device_id,
+                        "remote_device_name": name_of(&device_id),
+                        "local": peer_id,
+                        "controller_user": "",
+                        "path": path,
+                        "info": data_str,
+                    })
+                }
+                _ => {
+                    // alarm
+                    let info = match data.get("info") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => other.to_string(),
+                        None => data_str,
+                    };
+                    json!({
+                        "guid": guid,
+                        "created_at": ts,
+                        "typ": typ,
+                        "device": device_id,
+                        "report_device_name": name_of(&device_id),
+                        "account": "",
+                        "info": info,
+                    })
+                }
+            };
+            items.push(item);
+        }
     }
-    Json(json!({ "data": data, "total": total }))
+    // newest first, then in-memory pagination
+    items.reverse();
+    let total = items.len() as i64;
+    let offset = ((current - 1) * page_size).max(0) as usize;
+    let page: Vec<Value> = items.into_iter().skip(offset).take(page_size as usize).collect();
+    Json(json!({ "data": page, "total": total }))
 }
 
 pub async fn audits_conn(State(pool): State<SqlitePool>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {

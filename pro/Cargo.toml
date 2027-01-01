@@ -1,6 +1,6 @@
 [package]
 name = "rustdesk-pro"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2021"
 license = "AGPL-3.0"
 description = "Open-source reimplementation of the RustDesk Server Pro control plane (REST API + web console)"
