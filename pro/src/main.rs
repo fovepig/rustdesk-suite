@@ -32,6 +32,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const STYLE_CSS: &str = include_str!("../web/style.css");
+const PWCHANGE_JS: &str = include_str!("../web/pwchange.js");
 
 async fn index() -> Response {
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX_HTML).into_response()
@@ -41,6 +42,9 @@ async fn app_js() -> Response {
 }
 async fn style_css() -> Response {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE_CSS).into_response()
+}
+async fn pwchange_js() -> Response {
+    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], PWCHANGE_JS).into_response()
 }
 async fn api_not_found() -> Response {
     (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response()
@@ -69,6 +73,7 @@ fn app(pool: SqlitePool) -> Router {
         .route("/avatar/{name}", get(compat::avatar_get))
         .route("/assets/app.js", get(app_js))
         .route("/assets/style.css", get(style_css))
+        .route("/assets/pwchange.js", get(pwchange_js))
         // ---- internal gateway for the patched hbbs (X-Pro-Secret) ----
         .route("/api/internal/hbbs/check", post(internal::hbbs_check))
         // ---- public invite pages ----
@@ -131,6 +136,8 @@ fn app(pool: SqlitePool) -> Router {
         .route("/api/id-change-support", get(compat::id_change_get).put(compat::id_change_put))
         .route("/api/check/read", get(compat::check_read))
         .route("/api/notices", get(compat::notices))
+        .route("/api/account/password-state", get(compat::account_password_state))
+        .route("/api/account/change-credentials", post(compat::account_change_credentials))
         .route("/api/audits/conn", get(compat::audits_conn))
         .route("/api/audits/file", get(compat::audits_file))
         .route("/api/audits/alarm", get(compat::audits_alarm))

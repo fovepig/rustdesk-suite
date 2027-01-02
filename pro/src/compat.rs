@@ -1,7 +1,7 @@
 //! Compatibility layer for the OFFICIAL RustDesk Server Pro web console ("/api/*" wire format).
 //! Lets the official UmiJS WebUI (served from data/webui via /static/*) talk to our backend.
 //! Our numeric ids are exposed as string "guid"s.
-use crate::auth::{hash_password, require_scope};
+use crate::auth::{auth_user, hash_password, require_scope};
 use crate::model::{device_by_id, set_setting, setting, setting_bool, user_by_id, user_by_name, Device, User};
 use crate::util::{new_guid, now, parse_body, rand_token, sha256_hex, sv, ApiError};
 use axum::extract::{Path, Query, State};
@@ -22,12 +22,43 @@ fn jerr(msg: &str) -> Json<Value> {
 }
 
 async fn op(pool: &SqlitePool, headers: &HeaderMap) -> Result<User, Response> {
-    require_scope(pool, headers, "").await.map_err(|e| e.into_response())
+    let user = op_boot(pool, headers).await?;
+    if let Some(r) = must_change_pw(&user) {
+        return Err(r);
+    }
+    Ok(user)
+}
+
+/// Like `op()` but ignores the must-change-password gate (used by initialState so the
+/// first-login dialog can boot inside the console).
+async fn op_boot(pool: &SqlitePool, headers: &HeaderMap) -> Result<User, Response> {
+    let user = auth_user(pool, headers).await.map_err(|e| e.into_response())?;
+    if !user.is_admin && crate::auth::console_scopes(pool, &user).await.is_empty() {
+        return Err(ApiError::forbidden("Admin required!").into_response());
+    }
+    Ok(user)
+}
+
+/// While the account still uses the default password every console endpoint is blocked
+/// with this error; the injected first-login dialog changes it via /api/account/*.
+fn must_change_pw(user: &User) -> Option<Response> {
+    if user.must_change_password {
+        Some(
+            (StatusCode::FORBIDDEN, Json(json!({ "error": "Please change the default password first." })))
+                .into_response(),
+        )
+    } else {
+        None
+    }
 }
 
 /// Like `op()` but requires a specific console scope (same scope names as `/admin/api/*`).
 async fn op_scope(pool: &SqlitePool, headers: &HeaderMap, scope: &str) -> Result<User, Response> {
-    require_scope(pool, headers, scope).await.map_err(|e| e.into_response())
+    let user = require_scope(pool, headers, scope).await.map_err(|e| e.into_response())?;
+    if let Some(r) = must_change_pw(&user) {
+        return Err(r);
+    }
+    Ok(user)
 }
 
 /// Audit endpoints: `audits` scope + the ONLY_ADMIN_ACCESS_LOGS gate (mirrors /api/audit*).
@@ -160,6 +191,15 @@ pub async fn static_asset(Path(path): Path<String>) -> Response {
     let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     if matches!(ext.as_str(), "js" | "mjs") {
         bytes = rewrite_ui_bundle(bytes);
+    } else if ext == "html" && path == "index.html" {
+        // First-login dialog for the default account: inject our helper script.
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if !text.contains("/assets/pwchange.js") {
+                bytes = text
+                    .replace("</body>", "<script src=\"/assets/pwchange.js\"></script></body>")
+                    .into_bytes();
+            }
+        }
     }
     let ct = match ext.as_str() {
         "js" | "mjs" => "application/javascript; charset=utf-8",
@@ -287,7 +327,7 @@ fn expected_license_key() -> String {
 
 /// POST /api/initialState
 pub async fn initial_state(State(pool): State<SqlitePool>, headers: HeaderMap) -> Response {
-    let user = match op(&pool, &headers).await {
+    let user = match op_boot(&pool, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
@@ -461,6 +501,85 @@ pub async fn check_read(State(pool): State<SqlitePool>, headers: HeaderMap) -> R
 /// GET /api/notices (official 404)
 pub async fn notices() -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// first-login credential change (default admin account: admin / test1234)
+// ---------------------------------------------------------------------------
+
+/// GET /api/account/password-state — polled by the injected first-login dialog.
+pub async fn account_password_state(State(pool): State<SqlitePool>, headers: HeaderMap) -> Response {
+    let user = match auth_user(&pool, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e.into_response(),
+    };
+    Json(json!({ "must_change": user.must_change_password, "username": user.name })).into_response()
+}
+
+/// POST /api/account/change-credentials {password, confirm_password?, username?} —
+/// required on first login with the default account; the username change is optional.
+pub async fn account_change_credentials(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
+    let user = match auth_user(&pool, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e.into_response(),
+    };
+    let v = parse_body(&body);
+    let password = sv(&v, "password");
+    let confirm = sv(&v, "confirm_password");
+    // Outside the forced first-login flow the current password must be supplied.
+    if !user.must_change_password {
+        let cur = sv(&v, "current_password");
+        if cur.is_empty() || !crate::auth::verify_password(&cur, &user.password_hash).await {
+            return jerr("Current password is incorrect").into_response();
+        }
+    }
+    if password.len() < 8 {
+        return jerr("Password must be at least 8 characters").into_response();
+    }
+    if password == "test1234" {
+        return jerr("The new password must not be the default password").into_response();
+    }
+    if !confirm.is_empty() && confirm != password {
+        return jerr("Passwords do not match").into_response();
+    }
+    let new_name = sv(&v, "username").trim().to_string();
+    let new_name = if new_name.is_empty() || new_name == user.name {
+        user.name.clone()
+    } else {
+        if new_name.len() > 64 || new_name.contains(' ') {
+            return jerr("Invalid user name").into_response();
+        }
+        if let Some(other) = user_by_name(&pool, &new_name).await.ok().flatten() {
+            if other.id != user.id {
+                return jerr("User already exists").into_response();
+            }
+        }
+        new_name
+    };
+    let hash = match hash_password(&password).await {
+        Ok(h) => h,
+        Err(e) => return e.into_response(),
+    };
+    let res = sqlx::query("UPDATE users SET name = ?, password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?")
+        .bind(&new_name)
+        .bind(&hash)
+        .bind(now())
+        .bind(user.id)
+        .execute(&pool)
+        .await;
+    if let Err(e) = res {
+        log::error!("account_change_credentials: {e}");
+        return jerr("Failed to update credentials").into_response();
+    }
+    // Revoke every other session of this account (keep the caller's own token).
+    let keep = presented_hash(&headers);
+    let _ = sqlx::query("DELETE FROM auth_tokens WHERE user_id = ? AND token_hash != ?")
+        .bind(user.id)
+        .bind(&keep)
+        .execute(&pool)
+        .await;
+    crate::admin::audit_admin(&pool, &user, "user.update", json!({"id": user.id, "self": true, "username_changed": new_name != user.name})).await;
+    Json(json!({ "ok": true, "username": new_name })).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -926,7 +1045,7 @@ pub async fn user_update(State(pool): State<SqlitePool>, headers: HeaderMap, bod
     if let Some(pw) = v.get("password").and_then(|x| x.as_str()) {
         if !pw.is_empty() {
             if let Ok(h) = hash_password(pw).await {
-                let _ = sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+                let _ = sqlx::query("UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?")
                     .bind(&h).bind(t).bind(id).execute(&pool).await;
             }
         }

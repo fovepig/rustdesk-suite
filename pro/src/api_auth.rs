@@ -112,6 +112,15 @@ pub async fn login(
         }
     };
     crate::util::rate_clear(&user_key);
+    // The built-in default account (admin / test1234): the first web login forces a
+    // password change (covers databases created before the flag existed).
+    if user.name.eq_ignore_ascii_case("admin") && password == "test1234" && !user.must_change_password {
+        user.must_change_password = true;
+        let _ = sqlx::query("UPDATE users SET must_change_password = 1 WHERE id = ?")
+            .bind(user.id)
+            .execute(&pool)
+            .await;
+    }
     if user.status == 0 {
         return Err(ApiError::bad("Account is disabled"));
     }

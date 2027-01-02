@@ -12,3 +12,7 @@ deploy/data/
 __pycache__/
 *.pyc
 /data/
+
+# only the root README.md is tracked; other markdown stays out of the repo
+*.md
+!/README.md

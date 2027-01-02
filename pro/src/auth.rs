@@ -177,6 +177,10 @@ pub async fn has_scope(pool: &SqlitePool, user: &User, scope: &str) -> bool {
 /// Requires a logged-in console operator holding `scope` (empty scope = any operator).
 pub async fn require_scope(pool: &SqlitePool, headers: &HeaderMap, scope: &str) -> ApiResult<User> {
     let u = auth_user(pool, headers).await?;
+    // Default-password accounts cannot use console APIs until the password is changed.
+    if u.must_change_password {
+        return Err(ApiError::forbidden("Please change the default password first."));
+    }
     if u.is_admin {
         return Ok(u);
     }

@@ -1,99 +1,82 @@
 # rustdesk-suite
 
-一体化 RustDesk 套件单仓库（布局参考 CrossDesk）：**开源客户端 + 开源服务端 + 自研开源 Pro 控制面**，一个仓库统一管理、统一构建、统一部署。
+RustDesk **服务端自研套件**：自研开源的 Pro 控制面 + 开源服务端（hbbs / hbbr），一个仓库统一管理、构建与部署。
 
-| 目录 | 内容 | 来源 | 版本快照 |
-| --- | --- | --- | --- |
-| [`client/`](client/) | RustDesk 桌面/移动客户端（Rust 核心 + Flutter UI + scrap 采集/编解码） | [rustdesk/rustdesk](https://github.com/rustdesk/rustdesk) | v1.5.5, 2026-12-31 (087d754) |
-| [`server/`](server/) | 开源服务端：hbbs（ID/信令）、hbbr（中继）、rustdesk-utils | [rustdesk/rustdesk-server](https://github.com/rustdesk/rustdesk-server) | v1.1.17, 2026-12-29 (27dc6db) |
-| [`pro/`](pro/) | **自研 Pro 控制面**：REST API(21114) + Web 控制台 + 官方 WebUI 兼容层 + 地址簿/用户/分组/审计/OIDC/LDAP/客户端生成 | 本项目原创（AGPL-3.0） | v0.9.5 |
-| `deploy/` | Dockerfile + docker-compose 一键部署（hbbs + hbbr + pro） | 本项目 | — |
-| `scripts/` | 上游同步脚本、构建脚本 | 本项目 | — |
+| 目录 | 内容 |
+| --- | --- |
+| [`pro/`](pro/) | **自研 Pro 控制面**（Rust，axum + SQLite，端口 21114）：账号体系、地址簿、设备/分组、策略、审计、OIDC/LDAP、2FA、角色权限、API 令牌、自定义客户端、Web 控制台 |
+| [`server/`](server/) | 开源服务端 hbbs（ID/信令：21115/21116/21118）与 hbbr（中继：21117/21119），含可选 Pro 联动补丁（`PRO_API_URL`） |
+| `deploy/` | Dockerfile + docker-compose 一键部署（hbbs + hbbr + pro） |
+| `scripts/`、`tools/` | 上游同步脚本、联调验证工具 |
 
-`libs/hbb_common`（线上协议 protobuf / 加密流 / TCP/UDP/WS/WebRTC 公共库，来自
-[rustdesk/hbb_common](https://github.com/rustdesk/hbb_common) @ 4cf6fa7）已 vendor 进
-`client/libs/hbb_common/` 与 `server/libs/hbb_common/`（去 submodule，开箱即可 `cargo build`）。
+**客户端不在本仓库**：请使用开源 RustDesk 客户端
+**[rustdesk/rustdesk](https://github.com/rustdesk/rustdesk)**（配合 v1.5.5 验证；客户端无需修改，
+把「API 服务器」指向本套件即可获得 Pro 功能）。
 
-## 这套组合能干什么
+## 自研 Pro 控制面 vs 官方 RustDesk Server Pro
 
-- **基础远控**（上游开源）：ID 注册、打洞直连（UDP/TCP/IPv6/WebRTC 竞速）、hbbr 中继、
-  端到端 NaCl 加密、文件传输、端口转发、终端、隐私屏、剪贴板、音频、多屏、录屏等。
-- **Pro 控制面**（`pro/`，净室重写，与官方闭源 Pro 的 API 协议兼容）：原版客户端无需修改即可使用
-  - 用户账户体系：登录/JWT/心跳/多设备绑定、2FA(TOTP)、禁用/启用
-  - 地址簿：个人地址簿、标签/标签色、共享地址簿、peer 增删改
-  - 设备管理：在线状态、归属用户、设备分组、别名/备注
-  - 审计日志：API 审计 + 客户端上报的连接/文件传输审计、会话录像上传
-  - OIDC 单点登录（授权码 + 设备轮询）、LDAP 登录
-  - Web 控制台（21114 端口）：设备/用户/分组/地址簿/审计/设置/客户端部署
-  - **官方 WebUI 兼容层**（v0.9）：把官方 1.8.8 控制台静态资源（官方发布包 `amd64/static/*`）
-    拷进 `<data>/webui/` 即可**原样**运行官方 UmiJS 控制台——`/api/*` 官方控制面协议由自研
-    兼容层提供（约 110 条路由），`/` 自动跳官方 UI，内置控制台保留在 `/console`
-  - 自定义客户端生成：生成带预置服务器配置的安装包（导入配置 / 静默安装脚本）
-  - 开放 API token（脚本化管理）
+官方 RustDesk Server Pro 为闭源商业版；本仓库的 `pro/` 是**独立自研的开源实现**（AGPL-3.0，Rust），
+对照官方公开的客户端协议与功能逐项对齐：
+
+| 能力 | 官方 Pro | 自研 Pro（`pro/`） |
+| --- | --- | --- |
+| 授权 | 闭源商业许可 | **开源 AGPL-3.0** |
+| 客户端接入 | 原版客户端配置 API 服务器 | ✅ 相同：原版客户端无需修改 |
+| 登录 / 2FA（TOTP、备用码）/ 邮箱验证码 / 找回密码 | ✅ | ✅ |
+| OIDC 单点登录 / LDAP | ✅ | ✅（OIDC fail-closed 验签） |
+| 地址簿（个人 / 共享 / 授权 / 回收站 / 规则） | ✅ | ✅（访问规则为近似实现） |
+| 设备 / 设备组 / 用户组 / 策略下发 | ✅ | ✅ |
+| 安全审计（连接 / 文件 / 报警 / 控制台操作） | ✅ | ✅ |
+| 角色权限（管理员角色 / 主控角色） | ✅ | ✅ 基础 |
+| Web 控制台 | 官方 WebUI | ✅ 内置控制台 `/console`；可选托管官方 WebUI 静态资源（`data/webui/`） |
+| API 令牌 / 邀请 / SMTP / 会话录像 / 自定义客户端 / GeoIP 中继 | ✅ | ✅ / 等价实现 |
+| 访问控制（需部署才可注册、仅管理员可访问、控制角色等） | ✅ | ✅（经 `server/` 联动补丁在 hbbs 侧执行） |
+| 许可证 | 商业授权 | 无需许可证（界面中的许可字段仅作展示） |
 
 ## 快速开始
 
 ```bash
-# 1) 构建全部（需要 Rust 1.80+ ；客户端另需 Flutter，可用上游 build.py）
-cd server && cargo build --release          # hbbs / hbbr / rustdesk-utils
-cd ../pro && cargo build --release          # rustdesk-pro（控制面）
-cd ../client && cargo build --release       # rustdesk 核心（Flutter 打包见 client/docs）
+# 1) 构建
+cd server && cargo build --release      # hbbs / hbbr / rustdesk-utils
+cd ../pro && cargo build --release      # rustdesk-pro（自研 Pro 控制面）
 
-# 2) 或者 Docker 一键起完整服务端
+# 2) 或 Docker 一键起完整服务端
 cd deploy && docker compose up -d
-#   hbbs 21115-21116(tcp/udp),21118  hbbr 21117,21119  pro(API+控制台) 21114
-#   首次打开 http://<server>:21114  默认 admin / test1234
-#   （可选）官方 WebUI：把官方 rustdesk-server-linux-amd64.tar.gz 的 amd64/static/* 解到
-#   pro 的 <data>/webui/，/ 即变成官方控制台；内置控制台仍在 /console
+#   pro: 21114   hbbs: 21115/21116(tcp+udp)/21118   hbbr: 21117/21119
 ```
 
-客户端配置：ID 服务器=`<host>`，中继=`<host>`，Key=`hbbs 的 id_ed25519.pub`，
-API 服务器（控制面）=`http://<host>:21114`（HTTPS 反代时填 https 地址）。
+- 首次打开 `http://<server>:21114`（或 `/console` 内置控制台）：默认账号 **admin / test1234**，
+  **首次登录后强制修改默认密码**（用户名可选择一并修改）。
+- 客户端配置：ID 服务器 / 中继 = `<host>`；Key = hbbs 的 `id_ed25519.pub`；API 服务器 = `http://<host>:21114`。
 
-## 与官方 RustDesk Server Pro 的关系（含 1.8.8 实测分析）
+## Web 控制台
 
-官方 Pro 闭源收费：[rustdesk-server-pro](https://github.com/rustdesk/rustdesk-server-pro)
-仓库只有安装脚本（install/update/uninstall + SLA），运行时装的是 Releases 里的预编译二进制
-（本仓库分析对象：`rustdesk-server-linux-amd64` v1.8.8，2026-11-19）。在 PVE VM 上实测：
+- `/`：若 `data/webui/` 放入了 WebUI 静态资源（官方控制台发布包的 `static/*`），自动托管该 WebUI；
+  否则显示内置控制台。
+- `/console`：内置控制台（始终可用，按角色权限裁剪导航）。
+- 版本更新提示、首次登录改密弹窗等均由后端提供，静态文件保持原样。
 
-- hbbs-pro 单二进制内嵌 API（21114）+ 内置 UmiJS Web 控制台（`/static/`，27 个页面 chunk）
-  + 地址簿模块（ab.rs）+ 团队（team.rs）；**无 license 也能启动并登录**（admin/test1234），
-  但地址簿写操作等会返回 `{"error":"License is not set"}`。
-- 启动日志暴露的服务端开关：`DEPLOYMENT_REQUIRED`（设备必须经 API 部署才能注册）、
-  `ACCESS_REQUIRE_LOGIN`、`ONLY_ADMIN_ACCESS_UNASSIGNED`、`DISABLE_NEW_DEVICE`、
-  `ID_CHANGE_SUPPORT`、`DISABLE_TCP_HTTP_PROXY`、`SYNC_DEVICE_NAME_WITH_HOSTNAME`、
-  `ALLOW_NON_ADMIN_SEE_OTHER_GROUP`、`ONLY_ADMIN_ACCESS_LOGS`、`ENABLE_IP_BLOCKER`、
-  `DISABLE_READ_ACCESSIBLE`、`NEW_USER_ENFORCE_TFA`、`AUDIT_RETENTION_DAYS`、
-  `MAX_TCP_PER_MIN/MAX_UDP_PER_MIN`、`MAX_MESSAGE_KB=2112` 等。
-- 控制台 JS 内 50+ 个管理接口，覆盖：地址簿(含回收站/规则/共享)、角色(admin-roles /
-  control-roles)、审计(conn/file/alarm/console + 远程断开)、策略(strategies/assign/op)、
-  设备/设备组/用户组、SMTP、LDAP、OIDC(settings/reorder/link)、Token、统一密钥对、
-  自定义客户端版本管理、Team、Geo、会话过期、TFA(备用码/强制)、邀请、公告等。
+## 端口与部署
 
-本仓库 `pro/` 是净室独立实现（不包含官方任何代码/二进制），对照**客户端协议**逐条对齐，
-并实现了上表的功能子集（详见 [pro/README.md](pro/README.md) 的“功能清单”对照表）：
-登录/2FA(强制+备用码)/邮箱验证码/OIDC/LDAP/找回密码、多地址簿+共享授权+回收站+旧版兼容、
-设备/设备组/用户分组/策略、心跳下发策略与远程断开、审计三件套+活动会话+控制台审计+仅管理员可见+保留清理、
-部署/分配 API、用户会话管理、录像、API 令牌、客户端生成器（hbbs 公钥默认）、SMTP+邀请设密链接、
-角色权限（管理员 scope 角色 / 控制角色 / 用户分组设备组授权）、geo 中继规则、站点公告、禁用可访问设备查询、
-自定义客户端版本管理（preset-* 预置分配）、数据库备份、Web 控制台（12 页）、
-官方 WebUI 兼容层（v0.9：托管官方 1.8.8 控制台静态包 + 官方 `/api/*` 协议，`/console` 为内置控制台）。
-`server/` 的 hbbs 另有可选联动补丁（`PRO_API_URL`）：DEPLOYMENT_REQUIRED / DISABLE_NEW_DEVICE /
-ACCESS_REQUIRE_LOGIN / ONLY_ADMIN_ACCESS_UNASSIGNED / ID_CHANGE_SUPPORT / 控制角色与用户分组授权 /
-geo 中继选择在 hbbs 侧生效。
-客户端接口契约由 `pro/tests/smoke_test.py` 185+ 断言端到端覆盖（含内置 SMTP sink 测邮件全流程）；
-`tools/hbbs_gate_test.py` 用原始 protobuf 报文验证 hbbs 联动。
+| 端口 | 协议 | 组件 | 用途 |
+| --- | --- | --- | --- |
+| **21114** | TCP (HTTP) | pro | 客户端 API + Web 控制台（唯一 HTTP 面，推荐 HTTPS 反代 / WAF 接入） |
+| 21115 | TCP | hbbs | NAT 类型测试 |
+| **21116** | TCP + UDP | hbbs | ID 注册 / 在线信令 / 打洞（**UDP 必须映射**） |
+| 21117 | TCP | hbbr | 中继转发（大流量长连接，直连映射，勿过 WAF） |
+| 21118 / 21119 | TCP | hbbs / hbbr | WebSocket 信令 / 中继（仅 Web 客户端使用，可选） |
 
-许可证：AGPL-3.0（同上游 client/server）。
+## 发布
 
-## 端口与 WAF
-
-完整的端口用途表与 WAF/反代接入建议见 **[docs/PORTS.md](docs/PORTS.md)**。
-一句话：**只有 21114（HTTP API + 控制台）适合过 WAF/HTTPS 反代**；21115–21119 是二进制/UDP/中继大流量，
-走防火墙 L4 直连（21116 的 UDP 必须映射）。
+GitHub Releases 提供 Linux 与 Windows 预编译包（`rustdesk-pro-*`、`rustdesk-server-patched-*`），
+由 GitHub Actions 自动构建与发布（推送 `v*` 标签触发）。
 
 ## 上游同步
 
 ```bash
-scripts/sync-upstream.sh   # 拉取 rustdesk / rustdesk-server / hbb_common 最新 master 并覆盖对应目录
+scripts/sync-upstream.sh   # 同步 server/（rustdesk-server 与 hbb_common 快照）
 ```
+
+## 许可证
+
+AGPL-3.0（与上游 client/server 一致）。

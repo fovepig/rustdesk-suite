@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS users (
   note TEXT NOT NULL DEFAULT '',
   status INTEGER NOT NULL DEFAULT 1,
   is_admin INTEGER NOT NULL DEFAULT 0,
+  must_change_password INTEGER NOT NULL DEFAULT 0,
   tfa_secret TEXT NOT NULL DEFAULT '',
   tfa_enabled INTEGER NOT NULL DEFAULT 0,
   tfa_pending_secret TEXT NOT NULL DEFAULT '',
@@ -280,7 +281,14 @@ pub async fn init(path: &str) -> anyhow::Result<SqlitePool> {
     if schema_version < 2 {
         let _ = sqlx::raw_sql("PRAGMA user_version = 2").execute(&pool).await;
     }
-    // Seed default admin account on first run: admin / test1234 (same as official Pro first login).
+    if schema_version < 3 {
+        let _ = sqlx::raw_sql("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0")
+            .execute(&pool)
+            .await;
+        let _ = sqlx::raw_sql("PRAGMA user_version = 3").execute(&pool).await;
+    }
+    // Seed default admin account on first run: admin / test1234.
+    // must_change_password=1 -> the first web login forces a password change.
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
         .fetch_one(&pool)
         .await?;
@@ -288,15 +296,15 @@ pub async fn init(path: &str) -> anyhow::Result<SqlitePool> {
         let hash = bcrypt::hash("test1234", 10)?;
         let now = crate::util::now();
         sqlx::query(
-            "INSERT INTO users (name, display_name, password_hash, status, is_admin, created_at, updated_at) \
-             VALUES ('admin', 'admin', ?, 1, 1, ?, ?)",
+            "INSERT INTO users (name, display_name, password_hash, status, is_admin, must_change_password, created_at, updated_at) \
+             VALUES ('admin', 'admin', ?, 1, 1, 1, ?, ?)",
         )
         .bind(&hash)
         .bind(now)
         .bind(now)
         .execute(&pool)
         .await?;
-        log::info!("created default admin account: admin / test1234 (please change it)");
+        log::info!("created default admin account: admin / test1234 (a password change is required on first login)");
     }
     Ok(pool)
 }

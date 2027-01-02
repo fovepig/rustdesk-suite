@@ -477,7 +477,7 @@ pub async fn user_password(
         return Err(ApiError::bad("password too short"));
     }
     let hash = hash_password(&password).await?;
-    sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?")
         .bind(&hash)
         .bind(now())
         .bind(id)

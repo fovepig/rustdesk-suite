@@ -151,16 +151,11 @@ jobs:
           tar -C dist/server-linux -czf "rustdesk-server-patched-${V}-linux-amd64.tar.gz" hbbs hbbr rustdesk-utils
           (cd dist/pro-win && zip -q -r "../../rustdesk-pro-${V}-windows-amd64.zip" rustdesk-pro.exe)
           (cd dist/server-win && zip -q -r "../../rustdesk-server-patched-${V}-windows-amd64.zip" hbbs.exe hbbr.exe rustdesk-utils.exe)
-          if [ -f "RELEASE_NOTES_${GITHUB_REF_NAME}.md" ]; then
-            cp "RELEASE_NOTES_${GITHUB_REF_NAME}.md" release_body.md
-          else
-            echo "" > release_body.md
-          fi
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          body_path: release_body.md
+          generate_release_notes: true
           overwrite_files: true
           files: |
             rustdesk-pro-*-linux-amd64.tar.gz

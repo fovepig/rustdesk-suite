@@ -64,6 +64,16 @@ def main():
     TOKEN = r.get("access_token", "")
     check("user payload shape", r.get("user", {}).get("name") == "admin" and "info" in r.get("user", {}))
 
+    # Default admin account: the first login forces a password change; console APIs
+    # are blocked until the password has been changed.
+    code, body = req("GET", "/api/user-list", token=TOKEN, expect=403)
+    check("default password blocks console APIs", code == 403 and "default password" in json.dumps(body), body)
+    code, body = req("POST", "/api/account/change-credentials",
+                     {"password": "SmokeAdmin#2027", "confirm_password": "SmokeAdmin#2027"}, token=TOKEN)
+    check("change default password", code == 200 and isinstance(body, dict) and body.get("ok") is True, body)
+    _, ul = req("GET", "/api/user-list?current=1&pageSize=5", token=TOKEN)
+    check("console APIs open after password change", isinstance(ul, dict) and ul.get("total", 0) >= 1, ul)
+
     _, me = req("POST", "/api/currentUser", {}, token=TOKEN)
     check("currentUser", me.get("name") == "admin" and me.get("is_admin") is True, me)
     code, _ = req("POST", "/api/currentUser", {}, token="badtoken", expect=401)
