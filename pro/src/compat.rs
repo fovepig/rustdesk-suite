@@ -156,10 +156,20 @@ fn replace_bytes(bytes: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
 const FOOTER_RUSTDESK_ITEM: &[u8] =
     br#",{key:"RustDesk",title:"rustdesk.com",href:"https://rustdesk.com",blankTarget:!0}"#;
 
+/// Upstream footer credit in the zh-CN locale of umi.js (stored \u-escaped): "由 ... 开发".
+const ZH_COPYRIGHT_OLD: &[u8] = br#"\u7531 Purslane Tech Pte. Ltd. \u5F00\u53D1"#;
+/// Our own footer statement shown in the zh-CN console.
+const ZH_COPYRIGHT_NEW: &[u8] = "由 Zcloud. Ltd. 参与二次开发".as_bytes();
+/// Catch-all for the upstream company name in every other locale, the fallback string
+/// and the bundled web client.
+const UPSTREAM_CREDIT: &[u8] = b"Purslane Tech Pte. Ltd.";
+const OUR_CREDIT: &[u8] = b"Zcloud. Ltd.";
+
 /// Serve-time rewrites for the official UI bundle (`data/webui` on disk stays untouched):
 /// 1. "new version available" check -> our repo's releases
 /// 2. hard-coded rustdesk.com references removed / redirected to our repo
-/// 3. catch-all: no `rustdesk.com` string may leak from the served bundle
+/// 3. footer credit -> Zcloud. Ltd. (zh-CN: "由 Zcloud. Ltd. 参与二次开发")
+/// 4. catch-all: no `rustdesk.com` string may leak from the served bundle
 fn rewrite_ui_bundle(mut bytes: Vec<u8>) -> Vec<u8> {
     let repo = update_repo();
     bytes = replace_bytes(bytes, OFFICIAL_UPDATE_SLUG, format!("{repo}/releases/latest").as_bytes());
@@ -176,6 +186,8 @@ fn rewrite_ui_bundle(mut bytes: Vec<u8>) -> Vec<u8> {
         b"https://rustdesk.com/docs/en/self-host/client-configuration/advanced-settings/",
         format!("https://github.com/{repo}").as_bytes(),
     );
+    bytes = replace_bytes(bytes, ZH_COPYRIGHT_OLD, ZH_COPYRIGHT_NEW);
+    bytes = replace_bytes(bytes, UPSTREAM_CREDIT, OUR_CREDIT);
     replace_bytes(bytes, b"rustdesk.com", format!("github.com/{repo}").as_bytes())
 }
 
