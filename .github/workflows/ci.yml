@@ -111,10 +111,15 @@ jobs:
           workspaces: server
       - name: Build (release)
         env:
-          # rustc on the windows runner crashes (0xc0000005) with the repo's release
-          # profile (lto + codegen-units=1 + panic=abort); build without LTO there.
+          # rustc on the windows runner crashes (0xc0000005 STATUS_ACCESS_VIOLATION)
+          # compiling hbbs with the repo's release profile; build with a softer
+          # profile (no LTO/strip/abort) and a bigger stack + fewer parallel jobs.
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_PANIC: "unwind"
+          CARGO_PROFILE_RELEASE_STRIP: "none"
+          RUST_MIN_STACK: "67108864"
+          CARGO_BUILD_JOBS: "2"
         run: cargo build --locked --release
       - uses: actions/upload-artifact@v4
         with:
