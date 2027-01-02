@@ -20,7 +20,7 @@ fn main() -> ResultType<()> {
     );
     let matches = App::new("hbbr")
         .version(version::VERSION)
-        .author("Purslane Ltd. <info@rustdesk.com>")
+        .author("ZCloud. Ltd. 参与二次开发")
         .about("RustDesk Relay Server")
         .args_from_usage(&args)
         .get_matches();

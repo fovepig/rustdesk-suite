@@ -156,19 +156,40 @@ fn replace_bytes(bytes: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
 const FOOTER_RUSTDESK_ITEM: &[u8] =
     br#",{key:"RustDesk",title:"rustdesk.com",href:"https://rustdesk.com",blankTarget:!0}"#;
 
-/// Upstream footer credit in the zh-CN locale of umi.js (stored \u-escaped): "由 ... 开发".
-const ZH_COPYRIGHT_OLD: &[u8] = br#"\u7531 Purslane Tech Pte. Ltd. \u5F00\u53D1"#;
-/// Our own footer statement shown in the zh-CN console.
-const ZH_COPYRIGHT_NEW: &[u8] = "由 Zcloud. Ltd. 参与二次开发".as_bytes();
-/// Catch-all for the upstream company name in every other locale, the fallback string
-/// and the bundled web client.
+/// Footer credit that replaces every upstream attribution in the served WebUI bundle.
+const OUR_CREDIT: &[u8] = "ZCloud. Ltd. 参与二次开发".as_bytes();
+/// Upstream company name still present in the English fallback string and the bundled
+/// web client (the locale entries are rewritten wholesale by `rewrite_copyright_values`).
 const UPSTREAM_CREDIT: &[u8] = b"Purslane Tech Pte. Ltd.";
-const OUR_CREDIT: &[u8] = b"Zcloud. Ltd.";
+const UPSTREAM_CREDIT_FALLBACK: &[u8] = b"Purslane Tech Pte. Ltd. Produced";
+
+/// Rewrite every `app.copyright.produced":"<value>"` locale entry (whatever the
+/// language, including \u-escaped values) to the same credit sentence.
+fn rewrite_copyright_values(bytes: Vec<u8>, credit: &[u8]) -> Vec<u8> {
+    const KEY: &[u8] = br#"app.copyright.produced":""#;
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(pos) = bytes[i..].windows(KEY.len()).position(|w| w == KEY) else {
+            out.extend_from_slice(&bytes[i..]);
+            break;
+        };
+        let start = i + pos + KEY.len();
+        let Some(end) = bytes[start..].iter().position(|&b| b == b'"') else {
+            out.extend_from_slice(&bytes[i..]);
+            break;
+        };
+        out.extend_from_slice(&bytes[i..start]);
+        out.extend_from_slice(credit);
+        i = start + end;
+    }
+    out
+}
 
 /// Serve-time rewrites for the official UI bundle (`data/webui` on disk stays untouched):
 /// 1. "new version available" check -> our repo's releases
 /// 2. hard-coded rustdesk.com references removed / redirected to our repo
-/// 3. footer credit -> Zcloud. Ltd. (zh-CN: "由 Zcloud. Ltd. 参与二次开发")
+/// 3. footer credit -> "ZCloud. Ltd. 参与二次开发" in every locale / fallback / web client
 /// 4. catch-all: no `rustdesk.com` string may leak from the served bundle
 fn rewrite_ui_bundle(mut bytes: Vec<u8>) -> Vec<u8> {
     let repo = update_repo();
@@ -186,7 +207,8 @@ fn rewrite_ui_bundle(mut bytes: Vec<u8>) -> Vec<u8> {
         b"https://rustdesk.com/docs/en/self-host/client-configuration/advanced-settings/",
         format!("https://github.com/{repo}").as_bytes(),
     );
-    bytes = replace_bytes(bytes, ZH_COPYRIGHT_OLD, ZH_COPYRIGHT_NEW);
+    bytes = rewrite_copyright_values(bytes, OUR_CREDIT);
+    bytes = replace_bytes(bytes, UPSTREAM_CREDIT_FALLBACK, OUR_CREDIT);
     bytes = replace_bytes(bytes, UPSTREAM_CREDIT, OUR_CREDIT);
     replace_bytes(bytes, b"rustdesk.com", format!("github.com/{repo}").as_bytes())
 }
