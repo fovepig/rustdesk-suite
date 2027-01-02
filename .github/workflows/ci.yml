@@ -158,9 +158,8 @@ jobs:
           git log -1 --pretty=%s > release_body.txt
           PREV="$(git tag --sort=-creatordate | grep -vx "${GITHUB_REF_NAME}" | head -1 || true)"
           if [ -n "$PREV" ]; then
-            printf '
-Full Changelog: %s/%s/compare/%s...%s
-' "${{ github.server_url }}" "${{ github.repository }}" "$PREV" "${GITHUB_REF_NAME}" >> release_body.txt
+            echo "" >> release_body.txt
+            echo "Full Changelog: ${{ github.server_url }}/${{ github.repository }}/compare/${PREV}...${GITHUB_REF_NAME}" >> release_body.txt
           fi
           cat release_body.txt
       - name: Publish release
