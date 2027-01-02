@@ -128,6 +128,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: rustdesk-pro-linux-amd64
@@ -151,11 +153,21 @@ jobs:
           tar -C dist/server-linux -czf "rustdesk-server-patched-${V}-linux-amd64.tar.gz" hbbs hbbr rustdesk-utils
           (cd dist/pro-win && zip -q -r "../../rustdesk-pro-${V}-windows-amd64.zip" rustdesk-pro.exe)
           (cd dist/server-win && zip -q -r "../../rustdesk-server-patched-${V}-windows-amd64.zip" hbbs.exe hbbr.exe rustdesk-utils.exe)
+      - name: Release description (brief)
+        run: |
+          git log -1 --pretty=%s > release_body.txt
+          PREV="$(git tag --sort=-creatordate | grep -vx "${GITHUB_REF_NAME}" | head -1 || true)"
+          if [ -n "$PREV" ]; then
+            printf '
+Full Changelog: %s/%s/compare/%s...%s
+' "${{ github.server_url }}" "${{ github.repository }}" "$PREV" "${GITHUB_REF_NAME}" >> release_body.txt
+          fi
+          cat release_body.txt
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          generate_release_notes: true
+          body_path: release_body.txt
           overwrite_files: true
           files: |
             rustdesk-pro-*-linux-amd64.tar.gz
