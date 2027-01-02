@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   pro:
-    name: rustdesk-pro build + E2E smoke
+    name: rustdesk-pro build + E2E smoke (linux)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -39,8 +39,38 @@ jobs:
           name: rustdesk-pro-linux-amd64
           path: pro/target/release/rustdesk-pro
 
+  pro-windows:
+    name: rustdesk-pro build + E2E smoke (windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: pro
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pro
+      - name: Build (release)
+        run: cargo build --locked --release
+      - name: E2E smoke test
+        run: |
+          DATA="$RUNNER_TEMP/ci-pro-data"
+          rm -rf "$DATA" && mkdir -p "$DATA"
+          PRO_PORT=21114 PRO_HOST=127.0.0.1 ./target/release/rustdesk-pro.exe --data "$DATA" > "$RUNNER_TEMP/pro.log" 2>&1 &
+          for i in $(seq 1 60); do
+            curl -sf http://127.0.0.1:21114/api/health > /dev/null && break
+            sleep 0.5
+          done
+          python tests/smoke_test.py http://127.0.0.1:21114
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-pro-windows-amd64
+          path: pro/target/release/rustdesk-pro.exe
+
   server:
-    name: rustdesk-server build
+    name: rustdesk-server build (linux)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -63,26 +93,62 @@ jobs:
             server/target/release/hbbr
             server/target/release/rustdesk-utils
 
+  server-windows:
+    name: rustdesk-server build (windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: server
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - name: Build (release)
+        run: cargo build --locked --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-server-windows-amd64
+          path: |
+            server/target/release/hbbs.exe
+            server/target/release/hbbr.exe
+            server/target/release/rustdesk-utils.exe
+
   release:
     name: GitHub Release (tag only)
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [ pro, server ]
+    needs: [ pro, pro-windows, server, server-windows ]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: rustdesk-pro-linux-amd64
-          path: dist/pro
+          path: dist/pro-linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: rustdesk-pro-windows-amd64
+          path: dist/pro-win
       - uses: actions/download-artifact@v4
         with:
           name: rustdesk-server-linux-amd64
-          path: dist/server
+          path: dist/server-linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: rustdesk-server-windows-amd64
+          path: dist/server-win
       - name: Package
         run: |
           V="${GITHUB_REF_NAME#v}"
-          tar -C dist/pro -czf "rustdesk-pro-${V}-linux-amd64.tar.gz" rustdesk-pro
-          tar -C dist/server -czf "rustdesk-server-patched-${V}-linux-amd64.tar.gz" hbbs hbbr rustdesk-utils
+          tar -C dist/pro-linux -czf "rustdesk-pro-${V}-linux-amd64.tar.gz" rustdesk-pro
+          tar -C dist/server-linux -czf "rustdesk-server-patched-${V}-linux-amd64.tar.gz" hbbs hbbr rustdesk-utils
+          (cd dist/pro-win && zip -q -r "../../rustdesk-pro-${V}-windows-amd64.zip" rustdesk-pro.exe)
+          (cd dist/server-win && zip -q -r "../../rustdesk-server-patched-${V}-windows-amd64.zip" hbbs.exe hbbr.exe rustdesk-utils.exe)
           if [ -f "RELEASE_NOTES_${GITHUB_REF_NAME}.md" ]; then
             cp "RELEASE_NOTES_${GITHUB_REF_NAME}.md" release_body.md
           else
@@ -93,7 +159,10 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           body_path: release_body.md
+          overwrite_files: true
           files: |
             rustdesk-pro-*-linux-amd64.tar.gz
+            rustdesk-pro-*-windows-amd64.zip
             rustdesk-server-patched-*-linux-amd64.tar.gz
+            rustdesk-server-patched-*-windows-amd64.zip
           fail_on_unmatched_files: true
