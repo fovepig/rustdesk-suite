@@ -434,7 +434,7 @@ pub async fn invite_accept(State(pool): State<SqlitePool>, body: String) -> ApiR
     };
     let user = user_by_name(&pool, &name).await?.ok_or_else(|| ApiError::not_found("User not exist"))?;
     let hash = crate::auth::hash_password(&password).await?;
-    sqlx::query("UPDATE users SET password_hash = ?, status = CASE WHEN status = -1 THEN 1 ELSE status END, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET password_hash = ?, must_change_password = 0, status = CASE WHEN status = -1 THEN 1 ELSE status END, updated_at = ? WHERE id = ?")
         .bind(&hash)
         .bind(now())
         .bind(user.id)

@@ -213,8 +213,19 @@ fn rewrite_ui_bundle(mut bytes: Vec<u8>) -> Vec<u8> {
     replace_bytes(bytes, b"rustdesk.com", format!("github.com/{repo}").as_bytes())
 }
 
+/// A relative path made only of normal components (no `..`, no root, no Windows
+/// drive/UNC prefix such as `C:` that `Path::join` would treat as absolute).
+fn safe_rel_path(p: &str) -> bool {
+    if p.is_empty() || p.contains('\\') || p.contains(':') || p.contains("..") {
+        return false;
+    }
+    std::path::Path::new(p)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 pub async fn static_asset(Path(path): Path<String>) -> Response {
-    if path.contains("..") || path.starts_with('/') || path.contains('\\') {
+    if !safe_rel_path(&path) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let full = crate::util::webui_dir().join(&path);
@@ -560,12 +571,21 @@ pub async fn account_change_credentials(State(pool): State<SqlitePool>, headers:
     let v = parse_body(&body);
     let password = sv(&v, "password");
     let confirm = sv(&v, "confirm_password");
-    // Outside the forced first-login flow the current password must be supplied.
+    // Outside the forced first-login flow the current password must be supplied
+    // (rate limited: 10 wrong attempts per 10 minutes per account).
     if !user.must_change_password {
+        let rl_key = format!("pwchange:{}", user.id);
+        if !crate::util::rate_allowed(&rl_key, 10, 600) {
+            return (StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({ "error": "Too many failed attempts, please try again later" })))
+                .into_response();
+        }
         let cur = sv(&v, "current_password");
         if cur.is_empty() || !crate::auth::verify_password(&cur, &user.password_hash).await {
+            crate::util::rate_fail(&rl_key, 600);
             return jerr("Current password is incorrect").into_response();
         }
+        crate::util::rate_clear(&rl_key);
     }
     if password.len() < 8 {
         return jerr("Password must be at least 8 characters").into_response();
@@ -3246,7 +3266,7 @@ pub async fn user_avatar_delete(State(pool): State<SqlitePool>, headers: HeaderM
 
 /// GET /avatar/{name}
 pub async fn avatar_get(Path(name): Path<String>) -> Response {
-    if name.contains("..") || name.contains('/') || name.contains('\\') {
+    if !safe_rel_path(&name) || name.contains('/') {
         return StatusCode::NOT_FOUND.into_response();
     }
     let dir = crate::util::records_dir().parent().unwrap_or_else(|| std::path::Path::new(".")).join("avatars");
