@@ -155,7 +155,7 @@ jobs:
           (cd dist/server-win && zip -q -r "../../rustdesk-server-patched-${V}-windows-amd64.zip" hbbs.exe hbbr.exe rustdesk-utils.exe)
       - name: Release description (brief)
         run: |
-          git log -1 --pretty=%s > release_body.txt
+          git log -1 --pretty=%s -- . ':!.github' > release_body.txt
           PREV="$(git tag --sort=-creatordate | grep -vx "${GITHUB_REF_NAME}" | head -1 || true)"
           if [ -n "$PREV" ]; then
             echo "" >> release_body.txt
