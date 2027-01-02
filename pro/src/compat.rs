@@ -1021,8 +1021,19 @@ fn admin_role_name_of(v: &Value) -> String {
 
 /// POST /api/user  (create)
 pub async fn user_create(State(pool): State<SqlitePool>, headers: HeaderMap, body: String) -> Response {
-    if let Err(r) = op_scope(&pool, &headers, "users").await { return r; }
+    let me = match op_scope(&pool, &headers, "users").await { Ok(u) => u, Err(r) => return r };
     let v = parse_body(&body);
+    // The "users" scope is coarse: only a primary administrator may hand out administrator
+    // status or console roles (otherwise any users-scope operator could escalate).
+    if !me.is_admin
+        && (crate::util::sb(&v, "is_admin")
+            || !admin_role_name_of(&v).trim().is_empty()
+            || !sv(&v, "control_role_name").trim().is_empty())
+    {
+        return (StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Only the primary administrator can assign administrator status or roles" })))
+            .into_response();
+    }
     let name = sv(&v, "name").trim().to_string();
     if name.is_empty() || name.len() > 64 || name.contains(' ') {
         return jerr("Invalid user name").into_response();
@@ -1085,6 +1096,22 @@ pub async fn user_update(State(pool): State<SqlitePool>, headers: HeaderMap, bod
     let v = parse_body(&body);
     let Some(id) = id_of(&v, "guid") else { return jerr("missing guid").into_response() };
     let Some(mut user) = user_by_id(&pool, id).await.ok().flatten() else { return jerr("User not found").into_response() };
+    if !me.is_admin {
+        if user.is_admin {
+            return (StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "Only the primary administrator can modify an administrator account" })))
+                .into_response();
+        }
+        if v.get("is_admin").is_some()
+            || v.get("admin_role_name").is_some()
+            || v.get("admin_roles").is_some()
+            || v.get("control_role_name").is_some()
+        {
+            return (StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "Only the primary administrator can change administrator status or roles" })))
+                .into_response();
+        }
+    }
     let t = now();
     for (key, col) in [("display_name", "display_name"), ("email", "email"), ("note", "note"), ("avatar", "avatar")] {
         if let Some(val) = v.get(key).and_then(|x| x.as_str()) {
@@ -1173,6 +1200,11 @@ pub async fn user_delete(State(pool): State<SqlitePool>, headers: HeaderMap, Pat
     }
     if let Some(target) = user_by_id(&pool, uid).await.ok().flatten() {
         if target.is_admin {
+            if !me.is_admin {
+                return (StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "Only the primary administrator can delete an administrator account" })))
+                    .into_response();
+            }
             let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_admin = 1").fetch_one(&pool).await.unwrap_or(0);
             if admins <= 1 {
                 return jerr("Cannot delete the last admin").into_response();
@@ -1196,6 +1228,13 @@ pub async fn enable_users(State(pool): State<SqlitePool>, headers: HeaderMap, bo
         if let Ok(uid) = g.trim().parse::<i64>() {
             if disable && uid == me.id {
                 continue;
+            }
+            if !me.is_admin {
+                if let Some(t) = user_by_id(&pool, uid).await.ok().flatten() {
+                    if t.is_admin {
+                        continue;
+                    }
+                }
             }
             let _ = sqlx::query("UPDATE users SET status = ?, updated_at = ? WHERE id = ?")
                 .bind(status).bind(now()).bind(uid).execute(&pool).await;

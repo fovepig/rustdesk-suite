@@ -313,6 +313,13 @@ pub async fn user_create(
 ) -> ApiResult<Json<Value>> {
     let admin_user = require_scope(&pool, &headers, "users").await?;
     let v = parse_body(&body);
+    if !admin_user.is_admin
+        && (crate::util::sb(&v, "is_admin")
+            || v.get("admin_role_id").and_then(|x| x.as_i64()).unwrap_or(0) > 0
+            || v.get("control_role_id").and_then(|x| x.as_i64()).unwrap_or(0) > 0)
+    {
+        return Err(ApiError::forbidden("Only the primary administrator can assign administrator status or roles"));
+    }
     let name = sv(&v, "name").trim().to_string();
     if name.is_empty() || name.len() > 64 || name.contains(' ') {
         return Err(ApiError::bad("invalid user name"));
@@ -384,7 +391,15 @@ pub async fn user_update(
 ) -> ApiResult<Json<Value>> {
     let admin_user = require_scope(&pool, &headers, "users").await?;
     let v = parse_body(&body);
-    let _ = user_by_id(&pool, id).await?.ok_or_else(|| ApiError::not_found("user not found"))?;
+    let target = user_by_id(&pool, id).await?.ok_or_else(|| ApiError::not_found("user not found"))?;
+    if !admin_user.is_admin {
+        if target.is_admin {
+            return Err(ApiError::forbidden("Only the primary administrator can modify an administrator account"));
+        }
+        if v.get("is_admin").is_some() || v.get("admin_role_id").is_some() || v.get("control_role_id").is_some() {
+            return Err(ApiError::forbidden("Only the primary administrator can change administrator status or roles"));
+        }
+    }
     for (key, col) in [
         ("display_name", "display_name"),
         ("email", "email"),
@@ -452,6 +467,9 @@ pub async fn user_delete(
     }
     let target = user_by_id(&pool, id).await?.ok_or_else(|| ApiError::not_found("user not found"))?;
     if target.is_admin {
+        if !admin.is_admin {
+            return Err(ApiError::forbidden("Only the primary administrator can delete an administrator account"));
+        }
         let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_admin = 1").fetch_one(&pool).await?;
         if admins <= 1 {
             return Err(ApiError::bad("Cannot delete the last admin"));
@@ -470,7 +488,14 @@ pub async fn user_password(
     Path(id): Path<i64>,
     body: String,
 ) -> ApiResult<Json<Value>> {
-    require_scope(&pool, &headers, "users").await?;
+    let admin = require_scope(&pool, &headers, "users").await?;
+    if !admin.is_admin {
+        if let Some(t) = user_by_id(&pool, id).await? {
+            if t.is_admin {
+                return Err(ApiError::forbidden("Only the primary administrator can change an administrator's password"));
+            }
+        }
+    }
     let v = parse_body(&body);
     let password = sv(&v, "password");
     if password.len() < 4 {
@@ -497,6 +522,13 @@ pub async fn user_tfa(
 ) -> ApiResult<Json<Value>> {
     let admin = require_scope(&pool, &headers, "users").await?;
     let v = parse_body(&body);
+    if !admin.is_admin {
+        if let Some(t) = user_by_id(&pool, id).await? {
+            if t.is_admin {
+                return Err(ApiError::forbidden("Only the primary administrator can manage an administrator's 2FA"));
+            }
+        }
+    }
     if sv(&v, "action") == "backup_codes" {
         let _ = user_by_id(&pool, id).await?.ok_or_else(|| ApiError::not_found("user not found"))?;
         let codes = crate::auth::generate_backup_codes(&pool, id, 8).await?;
